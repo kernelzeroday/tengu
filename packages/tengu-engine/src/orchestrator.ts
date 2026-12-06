@@ -4,6 +4,7 @@ import { Agent, type AgentTool, type BeforeToolCallContext, type StreamFn } from
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { InterceptEngine } from "@tengu/intercept";
 import {
+	auditJavaScriptSource,
 	EvidenceStore,
 	JobManager,
 	ListenerManager,
@@ -12,9 +13,10 @@ import {
 	ScriptWorkspace,
 	VulnIntelService,
 } from "@tengu/ops";
-import type { FindingRetest, SideQuestion, Task, TenguStore } from "@tengu/store";
+import { checkTargetScope, type FindingRetest, type SideQuestion, type Task, type TenguStore } from "@tengu/store";
 import { buildColdDigest } from "./coldgraph.ts";
 import { compactAgentMessages } from "./compaction.ts";
+import { AttackDimensions, inferDimension, normalizeDimension } from "./dimension.ts";
 import { createLlmFindingCurator } from "./finding-curator.ts";
 import { renderBacklogHygiene, renderPacingGuidance } from "./hygiene-pacing.ts";
 import { detectRefusal, LlmPool } from "./llm-pool.ts";
@@ -577,6 +579,104 @@ export class TenguOrchestrator {
 		return true;
 	}
 
+	/**
+	 * Fast deterministic pre-Round-1 recon bootstrap (<5s): fetches target homepage,
+	 * robots.txt, sitemap.xml, and top prioritized <script src> bundles (e.g. main.js)
+	 * to seed the Asset Graph before planner-r1 launches attack workers.
+	 */
+	private async bootstrapInitialRecon(taskId: number): Promise<void> {
+		const assets = this.store.listAssets({ taskId });
+		if (assets.length === 0 || assets.length > 3) return;
+		const rootAsset = assets.find((a) => /^https?:\/\//i.test(a.value));
+		if (!rootAsset) return;
+
+		const scopeRules = this.store.listTaskScope(taskId);
+		const inScope = (url: string) => scopeRules.length === 0 || checkTargetScope(url, scopeRules).inScope;
+		if (!inScope(rootAsset.value)) return;
+
+		const fetchQuick = async (url: string, timeoutMs = 4000): Promise<string> => {
+			try {
+				const ac = new AbortController();
+				const t = setTimeout(() => ac.abort(), timeoutMs);
+				t.unref?.();
+				const res = await fetch(url, { signal: ac.signal, redirect: "follow" });
+				clearTimeout(t);
+				if (res.status >= 200 && res.status < 400) {
+					return (await res.text()).slice(0, 3_000_000);
+				}
+			} catch {
+				// best effort
+			}
+			return "";
+		};
+
+		try {
+			const baseUrl = new URL(rootAsset.value);
+			const discovered = new Set<string>();
+			const html = await fetchQuick(baseUrl.href, 5000);
+			if (!html) return;
+
+			for (const ep of auditJavaScriptSource(html).endpoints) {
+				const full = ep.startsWith("/") ? `${baseUrl.origin}${ep}` : ep;
+				if (inScope(full)) discovered.add(full);
+			}
+
+			// Extract & audit top 3 prioritized same-origin <script src> bundles
+			const scriptUrls = new Set<string>();
+			for (const m of html.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi)) {
+				try {
+					const resolved = new URL(m[1], baseUrl);
+					if (resolved.origin === baseUrl.origin && inScope(resolved.href)) {
+						scriptUrls.add(resolved.href);
+					}
+				} catch {
+					// ignore
+				}
+			}
+			const scoreScript = (u: string) => {
+				const l = u.toLowerCase();
+				if (/\b(main|app|bundle|index)[^/]*\.m?js/.test(l)) return 0;
+				if (/chunk|routes|api/.test(l)) return 1;
+				if (/polyfill|runtime|vendor/.test(l)) return 3;
+				return 2;
+			};
+			const scripts = [...scriptUrls].sort((a, b) => scoreScript(a) - scoreScript(b)).slice(0, 3);
+			await Promise.all([
+				...scripts.map(async (sUrl) => {
+					const js = await fetchQuick(sUrl, 5000);
+					if (!js) return;
+					for (const ep of auditJavaScriptSource(js).endpoints) {
+						const full = ep.startsWith("/") ? `${baseUrl.origin}${ep}` : ep;
+						if (inScope(full)) discovered.add(full);
+					}
+				}),
+				(async () => {
+					const robots = await fetchQuick(`${baseUrl.origin}/robots.txt`, 3000);
+					for (const m of robots.matchAll(/(?:Disallow|Allow):\s*(\/[^\s#]+)/gi)) {
+						const full = `${baseUrl.origin}${m[1]}`;
+						if (inScope(full)) discovered.add(full);
+					}
+				})(),
+			]);
+
+			const toInsert = [...discovered].slice(0, 100);
+			if (toInsert.length > 0) {
+				const inserted = this.store.upsertAssets(
+					toInsert.map((ep) => ({
+						taskId,
+						kind: "endpoint" as const,
+						value: ep,
+						label: "bootstrap_recon",
+						source: "bootstrap_recon",
+					})),
+				);
+				this.emit("info", taskId, `Pre-Round-1 bootstrap discovered ${inserted.length} endpoints from homepage/JS/robots.txt`);
+			}
+		} catch {
+			// best effort; never block task startup
+		}
+	}
+
 	async runTask(taskId: number, options?: { maxRounds?: number }): Promise<Task> {
 		const task = this.store.getTask(taskId);
 		if (!task) throw new Error(`Task #${taskId} not found`);
@@ -636,6 +736,7 @@ export class TenguOrchestrator {
 		};
 
 		try {
+			await this.bootstrapInitialRecon(taskId);
 			for (let round = 1; round <= maxRounds; round++) {
 				if (!(await this.waitIfPaused(taskId))) break;
 				const freshTask = this.store.getTask(taskId) ?? task;
@@ -694,12 +795,24 @@ export class TenguOrchestrator {
 				const coldDigests = buildColdDigest(allFacts, allDoneIntentNodes, 12, 8);
 				const openList = ov.intents.filter((i) => i.state === "open");
 				const runningList = ov.intents.filter((i) => i.state === "running");
+				const coveredDims = new Set<string>();
+				for (const i of ov.intents) {
+					const node = this.store.getExplorationNode(i.id);
+					const pd = normalizeDimension(String((node?.payload as Record<string, unknown>)?.dimension ?? ""));
+					coveredDims.add(pd || inferDimension(i.summary));
+				}
+				const allCoreDims = Object.values(AttackDimensions).filter((d) => d !== "lateral");
+				const matrixCoverage = {
+					covered: allCoreDims.filter((d) => coveredDims.has(d)),
+					untouched: allCoreDims.filter((d) => !coveredDims.has(d)),
+				};
 				const maxQueue = 8; // Pojun default: defaultIntentQueueLimit = 8
 				const pacingBlock = renderPacingGuidance(maxQueue, freshTask.maxWorkers, openList.length + runningList.length);
 				const hygieneBlock = renderBacklogHygiene(this.store, taskId, 15);
 				const compactOverview = JSON.stringify(
 					{
 						coverage: ov.coverage,
+						matrixCoverage,
 						goals: ov.goals.map((g) => ({ id: g.id, state: g.state, summary: g.summary })),
 						constraints: ov.constraints,
 						authProfiles: ov.authProfiles,

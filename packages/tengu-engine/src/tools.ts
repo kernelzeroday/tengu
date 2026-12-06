@@ -1,5 +1,5 @@
 import type { InterceptEngine } from "@tengu/intercept";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import {
@@ -66,7 +66,7 @@ export interface TenguToolContext {
 	httpAutoProbe?: boolean;
 }
 
-const MAX_TOOL_RESULT_CHARS = 24_000;
+const MAX_TOOL_RESULT_CHARS = 16_000;
 
 function ok(data: unknown): AgentToolResult {
 	const raw = typeof data === "string" ? data : JSON.stringify(data, null, 2);
@@ -1175,6 +1175,101 @@ export class TenguToolSet {
 		);
 	}
 
+	private browserProbe(): AgentTool<any> {
+		return makeTool(
+			"browser_probe",
+			"Browser Probe",
+			"Render an in-scope URL in a headless Chromium/Chrome browser to execute client-side JavaScript, inspect rendered SPA DOM routes, and verify DOM-level reflections.",
+			"parallel",
+			{
+				url: { type: "string", description: "In-scope URL to render in headless browser" },
+				timeout_ms: { type: "number", description: "Timeout in ms (default 15000, max 30000)" },
+			},
+			["url"],
+			async (p) => {
+				const targetUrl = String(p.url);
+				const scopeErr = this.assertTargetsInScope([targetUrl]);
+				if (scopeErr) return fail(scopeErr);
+
+				let browserBin = "";
+				for (const cand of ["chromium", "chromium-browser", "google-chrome", "brave-browser"]) {
+					try {
+						const found = execFileSync("which", [cand], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+						if (found) {
+							browserBin = found;
+							break;
+						}
+					} catch {
+						// try next
+					}
+				}
+				if (!browserBin) {
+					return fail("No headless Chromium/Chrome binary found on PATH (install chromium or google-chrome)");
+				}
+
+				const timeoutMs = Math.min(30_000, Math.max(3_000, Number(p.timeout_ms ?? 15_000)));
+				return new Promise<AgentToolResult>((resolve) => {
+					const child = spawn(
+						browserBin,
+						[
+							"--headless=new",
+							"--disable-gpu",
+							"--no-sandbox",
+							"--disable-dev-shm-usage",
+							"--virtual-time-budget=4000",
+							"--dump-dom",
+							targetUrl,
+						],
+						{ stdio: ["ignore", "pipe", "pipe"], detached: true },
+					);
+					let dom = "";
+					let stderr = "";
+					let settled = false;
+					const finish = (timedOut = false) => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(timer);
+						child.stdout?.destroy();
+						child.stderr?.destroy();
+						this.markUrlTested(targetUrl);
+						const titleMatch = dom.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+						const links = [...new Set([...dom.matchAll(/\bhref=["']([^"']+)["']/gi)].map((m) => m[1]!).slice(0, 40))];
+						resolve(
+							ok({
+								url: targetUrl,
+								browser: browserBin,
+								timed_out: timedOut,
+								title: titleMatch ? titleMatch[1]!.trim().slice(0, 120) : "",
+								dom_length: dom.length,
+								links,
+								dom_snippet: dom.slice(0, 8_000),
+								...(stderr.trim() ? { stderr_snippet: stderr.slice(0, 1_000) } : {}),
+							}),
+						);
+					};
+					const timer = setTimeout(() => {
+						if (child.pid) {
+							try {
+								process.kill(-child.pid, "SIGKILL");
+							} catch {
+								// ignore
+							}
+						}
+						finish(true);
+					}, timeoutMs);
+					child.stdout?.on("data", (d: Buffer) => {
+						if (dom.length < 128_000) dom += d.toString("utf8");
+					});
+					child.stderr?.on("data", (d: Buffer) => {
+						if (stderr.length < 4_000) stderr += d.toString("utf8");
+					});
+					child.on("close", () => finish(false));
+					child.on("error", () => finish(false));
+				});
+			},
+		);
+	}
+
 	private jsAudit(): AgentTool<any> {
 		return makeTool(
 			"js_audit",
@@ -1566,10 +1661,10 @@ export class TenguToolSet {
 						finish(-1, true);
 					}, timeoutMs);
 					child.stdout?.on("data", (d: Buffer) => {
-						if (stdout.length < 64_000) stdout += d.toString("utf8");
+						if (stdout.length < 12_000) stdout += d.toString("utf8");
 					});
 					child.stderr?.on("data", (d: Buffer) => {
-						if (stderr.length < 32_000) stderr += d.toString("utf8");
+						if (stderr.length < 6_000) stderr += d.toString("utf8");
 					});
 					child.on("close", (code) => finish(code ?? -1));
 					child.on("error", () => finish(-1, false));
@@ -2153,6 +2248,7 @@ export class TenguToolSet {
 			this.apiContract(),
 			this.httpProbe(),
 			this.jsAudit(),
+			this.browserProbe(),
 			this.jobStart(),
 			this.jobStatus(),
 			this.jobOutput(),
