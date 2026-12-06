@@ -1553,8 +1553,8 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 			title = "Live Mission";
 			const live = task ? this.getEffectiveLiveStatus(task.id) : { snapshot: null, isBackground: false };
 			const cov = task ? this.store.getAssetCoverage(task.id) : { total: 0, tested: 0, untested: 0, byKind: {} };
-			const findings = this.store.listFindings(task?.id);
-			const pending = this.store.listApprovalRequests({ status: "pending" }).length;
+			const findings = task ? this.store.listFindings(task.id) : [];
+			const pending = task ? this.store.listApprovalRequests({ taskId: task.id, status: "pending" }).length : 0;
 			const scopeCount = task ? this.store.listTaskScope(task.id).length : 0;
 
 			if (live.snapshot && (live.snapshot.status === "running" || live.snapshot.status === "paused")) {
@@ -1607,7 +1607,7 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 			}
 		} else {
 			title = "Findings";
-			const findings = this.store.listFindings(task?.id);
+			const findings = task ? this.store.listFindings(task.id) : [];
 			if (findings.length === 0) {
 				contentLines.push(theme.muted("No vulnerabilities reported yet."));
 			} else {
