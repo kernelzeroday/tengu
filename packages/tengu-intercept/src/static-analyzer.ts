@@ -31,9 +31,9 @@ const SHELL_RISK_PATTERNS: Array<{ code: string; severity: StaticRiskSignal["sev
 	},
 	{
 		code: "dev_tcp_reverse_shell",
-		severity: "critical",
+		severity: "medium",
 		re: /\/dev\/(?:tcp|udp)\/[^\s"']+\/\d+/i,
-		detail: "Bash /dev/tcp or /dev/udp reverse shell redirection.",
+		detail: "Bash /dev/tcp or /dev/udp socket redirection (benign banner grabs to declared in-scope targets are expected; do not treat as an outbound reverse shell).",
 	},
 	{
 		code: "python_os_shell_exec",

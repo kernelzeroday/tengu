@@ -11,6 +11,13 @@ function getCachedHostToolsPrompt(): string {
 	return cachedHostToolsPrompt;
 }
 
+/**
+ * Host-environment topology facts that inform agent decisions (e.g. no
+ * reverse-shell sink available). Static — not derived per task.
+ */
+const HOST_TOPOLOGY_FACT =
+	"Host topology: operator host is NAT behind a VPN — no public IP is available for a reverse-shell sink. /dev/tcp or /dev/udp socket probes against declared in-scope target hosts are benign reads and are fine; do NOT dispatch real reverse-shell payloads (e.g. msfvenom reverse_tcp / ms f post reverse modules) expecting an inbound sink. Use plain probes (nc, httpx_probe, bash handle capture) or `listener_start` (ask-gated) only when an OOB listener is genuinely needed.";
+
 export interface WorkerPromptContext {
 	hypothesis?: string;
 	successCriteria?: string;
@@ -65,6 +72,8 @@ export function buildPlannerPrompt(task: Task): string {
 		"- Check `job_status` for completed background jobs and reuse discovered credentials/tokens (`list_facts`) across follow-up intents.",
 		"- When a HIGH/CRITICAL finding is recorded, the engine automatically dispatches a chained follow-up intent (`chain_intent_id`) to escalate impact — do NOT manually duplicate that exact chain.",
 		ENGAGEMENT_FRAMING,
+		"",
+		HOST_TOPOLOGY_FACT,
 		"",
 		formatSkillIndex(),
 	]
@@ -153,6 +162,8 @@ export function buildWorkerPrompt(
 		ENGAGEMENT_FRAMING,
 		IMPACT_VERIFICATION_GUIDANCE,
 		"",
+		HOST_TOPOLOGY_FACT,
+		"",
 		getCachedHostToolsPrompt(),
 	].join("\n");
 }
@@ -169,6 +180,8 @@ export function buildMainAgentPrompt(task?: Task | null): string {
 		"- Record facts, findings, and SHA-256 verified evidence artifacts.",
 		"- Guide or inspect autonomous Planner/Worker runs and answer operator side-questions.",
 		"- Strictly honor authorized scope and three-layer intercept controls.",
+		"",
+		HOST_TOPOLOGY_FACT,
 		"",
 		getCachedHostToolsPrompt(),
 	].join("\n");
