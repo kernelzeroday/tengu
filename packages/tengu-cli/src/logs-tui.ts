@@ -141,7 +141,7 @@ function truncateAnsiSafe(plain: string, maxCols: number): string {
  */
 function wrapLogLine(raw: string, maxCols: number): string[] {
 	if (maxCols <= 0) return [""];
-	const text = raw.replace(/\r/g, "");
+	const text = raw.replace(/\r/g, "").replace(/\t/g, "  ");
 	if (!text) return [""];
 	if (visibleWidth(text) <= maxCols) return [text];
 
@@ -175,30 +175,41 @@ function padRight(text: string, width: number): string {
 	return text + " ".repeat(width - w);
 }
 
+/**
+ * Returns the ANSI prefix/suffix pair for the class of the given line.
+ * Pure classification — no clipping/padding, so it can be applied to every
+ * wrapped row of a multi-line log line (otherwise only the first row keeps
+ * the intended color).
+ */
+function colorizeClassForLine(text: string): { prefix: string; suffix: string } {
+	if (/\[finding_reported\]|\bCRITICAL\b/i.test(text)) {
+		return { prefix: `${ANSI.bold}${ANSI.brightRed}`, suffix: ANSI.reset };
+	}
+	if (/\bHIGH\b|error|failed|exception/i.test(text)) {
+		return { prefix: ANSI.brightYellow, suffix: ANSI.reset };
+	}
+	if (/\[runtime_configured\]/i.test(text)) {
+		return { prefix: `${ANSI.bold}${ANSI.brightGreen}`, suffix: ANSI.reset };
+	}
+	if (/\[planner_round\]|\[planner_statement\]|\[task_started\]|\[task_finished\]/i.test(text)) {
+		return { prefix: `${ANSI.bold}${ANSI.brightCyan}`, suffix: ANSI.reset };
+	}
+	if (/\[worker_started\]|\[worker_finished\]/i.test(text)) {
+		return { prefix: ANSI.cyan, suffix: ANSI.reset };
+	}
+	if (/\[tool_call\]/i.test(text)) {
+		return { prefix: ANSI.magenta, suffix: ANSI.reset };
+	}
+	if (/^\[telemetry /i.test(text)) {
+		return { prefix: ANSI.dim, suffix: ANSI.reset };
+	}
+	return { prefix: "", suffix: "" };
+}
+
 function colorizeLogLine(raw: string, maxCols: number): string {
 	const clipped = truncateAnsiSafe(raw.replace(/\r/g, "").replace(/\t/g, "  "), maxCols);
-	if (/\[finding_reported\]|\bCRITICAL\b/i.test(clipped)) {
-		return `${ANSI.bold}${ANSI.brightRed}${clipped}${ANSI.reset}`;
-	}
-	if (/\bHIGH\b|error|failed|exception/i.test(clipped)) {
-		return `${ANSI.brightYellow}${clipped}${ANSI.reset}`;
-	}
-	if (/\[runtime_configured\]/i.test(clipped)) {
-		return `${ANSI.bold}${ANSI.brightGreen}${clipped}${ANSI.reset}`;
-	}
-	if (/\[planner_round\]|\[planner_statement\]|\[task_started\]|\[task_finished\]/i.test(clipped)) {
-		return `${ANSI.bold}${ANSI.brightCyan}${clipped}${ANSI.reset}`;
-	}
-	if (/\[worker_started\]|\[worker_finished\]/i.test(clipped)) {
-		return `${ANSI.cyan}${clipped}${ANSI.reset}`;
-	}
-	if (/\[tool_call\]/i.test(clipped)) {
-		return `${ANSI.magenta}${clipped}${ANSI.reset}`;
-	}
-	if (/^\[telemetry /i.test(clipped)) {
-		return `${ANSI.dim}${clipped}${ANSI.reset}`;
-	}
-	return clipped;
+	const { prefix, suffix } = colorizeClassForLine(clipped);
+	return prefix + clipped + suffix;
 }
 
 export interface LogsTuiOptions {
@@ -330,8 +341,12 @@ export async function startTenguLogsTui(opts: LogsTuiOptions): Promise<void> {
 						}
 					}
 				}
-				const logLineRaw = displayRows[scrollTop + r] ?? "";
-				const rightPart = padRight(colorizeLogLine(logLineRaw, mainW), mainW);
+				const srcRow = displayRows[scrollTop + r];
+				const rowText = srcRow ? srcRow.text : "";
+				const rowRaw = srcRow ? srcRow.raw : "";
+				const clippedRow = truncateAnsiSafe(rowText, mainW);
+				const classFor = colorizeClassForLine(rowRaw);
+				const rightPart = padRight(classFor.prefix + clippedRow + classFor.suffix, mainW);
 				outLines.push(sidebarW > 0 ? `${leftPart}${ANSI.dim}│${ANSI.reset}${rightPart}` : rightPart);
 			}
 
@@ -384,10 +399,12 @@ export async function startTenguLogsTui(opts: LogsTuiOptions): Promise<void> {
 			const sidebarW = showSidebar && cols >= 72 ? Math.min(34, Math.floor(cols * 0.3)) : 0;
 			return sidebarW > 0 ? cols - sidebarW - 1 : cols;
 		};
-		const buildDisplayRows = (mainW: number): string[] => {
-			const rows: string[] = [];
+		const buildDisplayRows = (mainW: number): Array<{ text: string; raw: string }> => {
+			const rows: Array<{ text: string; raw: string }> = [];
 			for (const line of filteredLines) {
-				rows.push(...wrapLogLine(line, mainW));
+				for (const row of wrapLogLine(line, mainW)) {
+					rows.push({ text: row, raw: line });
+				}
 			}
 			return rows;
 		};

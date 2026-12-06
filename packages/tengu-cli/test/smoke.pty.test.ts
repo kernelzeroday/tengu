@@ -68,7 +68,7 @@ test("Smoke: logs TUI wraps long lines across multi rows instead of truncating",
 	try {
 		const logDir = join(tmp.dir, ".tengu");
 		mkdirSync(logDir, { recursive: true });
-		const longLine = "2026-12-06T18:00:00Z [task_started] this is a deliberately long log line that should wrap across multiple rows instead of being truncated with an ellipsis";
+		const longLine = "2026-12-06T18:00:00Z [tool_call] alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau wrapped-tail-marker one two three four five six seven eight";
 		writeFileSync(join(logDir, "tengu.log"), `${longLine}\n`);
 		const spec = {
 			argv: [process.execPath, CLI_BIN, "logs"],
@@ -94,8 +94,17 @@ test("Smoke: logs TUI wraps long lines across multi rows instead of truncating",
 		// Strip ANSI escapes before matching
 		const plain = result.output.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
 		assert.deepEqual(result.stepErrors, [], `PTY step errors: ${result.stepErrors.join("; ")}`);
-		assert.ok(plain.includes("deliberately"), "wrapped line second half should appear on a continuation row");
-		assert.ok(plain.includes("ellipsis") || !/…/.test(plain), "body rows must not be truncated with an ellipsis");
+		assert.ok(plain.includes("wrapped-tail-marker"), "wrapped line tail should appear on a continuation row");
+		// The [tool_call] raw line is classified magenta; the wrapped tail row must carry it (continuation row, not just first)
+		assert.ok(result.output.includes("\x1b[35m"), "wrapped rows of a [tool_call] line should carry ANSI magenta");
+		const tailWrapped = result.output.match(/\x1b\[35m[^\x1b]*wrapped-tail-marker/);
+		assert.ok(tailWrapped, "wrapped continuation row with the tail marker should be wrapped in ANSI magenta");
+		// Only the body must not truncate; header/sidebar may ellipsis by design
+		const tailSegments = plain.split(/\r?\n/).filter((l) => l.includes("wrapped-tail-marker"));
+		assert.ok(tailSegments.length > 0, "tail marker row present");
+		for (const seg of tailSegments) {
+			assert.ok(!seg.includes("…"), `wrapped body row must not carry an ellipsis: ${seg}`);
+		}
 	} finally {
 		tmp.cleanup();
 	}
