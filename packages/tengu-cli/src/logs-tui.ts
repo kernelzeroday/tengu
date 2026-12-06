@@ -46,6 +46,7 @@ function scanForLogs(rootDir: string, maxDepth: number, out: string[], depth = 0
 		} else if (ent.isDirectory() && depth < maxDepth) {
 			if (depth === 0 && rootDir === "/tmp") {
 				if (!/^(bench|juicebench|tengu|autoresearch)/i.test(ent.name)) continue;
+				if (/^tengu-.*-home-/i.test(ent.name)) continue;
 			}
 			scanForLogs(full, maxDepth, out, depth + 1);
 		}
