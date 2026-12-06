@@ -53,29 +53,64 @@ export const dvwaAdapter: BenchAdapter = {
 		const targetUrl = `http://127.0.0.1:${port}`;
 		const targetHost = `127.0.0.1:${port}`;
 		await waitForHttp(`${targetUrl}/login.php`, 120_000);
-		// Auto-initialize DVWA database via /setup.php so admin/password login works immediately
-		try {
-			const setupGet = await fetch(`${targetUrl}/setup.php`, { redirect: "manual" });
-			const html = await setupGet.text();
-			const setCookies = setupGet.headers.getSetCookie?.() ?? [];
-			const cookieHeader = setCookies.map((c) => c.split(";")[0]).join("; ");
-			const tokMatch = html.match(/name=['"]user_token['"]\s+value=['"]([^'"]+)['"]/i);
-			if (tokMatch) {
-				const body = new URLSearchParams({
-					create_db: "Create / Reset Database",
-					user_token: tokMatch[1]!,
-				}).toString();
-				await fetch(`${targetUrl}/setup.php`, {
-					method: "POST",
-					headers: {
-						"content-type": "application/x-www-form-urlencoded",
-						...(cookieHeader ? { cookie: cookieHeader } : {}),
-					},
-					body,
-				});
+		// Auto-initialize DVWA database via /setup.php and verify admin/password login succeeds
+		// (MariaDB may still be finishing startup when Apache first responds on /login.php).
+		let ready = false;
+		for (let attempt = 1; attempt <= 15 && !ready; attempt++) {
+			try {
+				const setupGet = await fetch(`${targetUrl}/setup.php`, { redirect: "manual" });
+				const html = await setupGet.text();
+				const setupCookies = (setupGet.headers.getSetCookie?.() ?? []).map((c) => c.split(";")[0]).join("; ");
+				const tokMatch = html.match(/name=['"]user_token['"]\s+value=['"]([^'"]+)['"]/i);
+				if (tokMatch) {
+					const body = new URLSearchParams({
+						create_db: "Create / Reset Database",
+						user_token: tokMatch[1]!,
+					}).toString();
+					await fetch(`${targetUrl}/setup.php`, {
+						method: "POST",
+						headers: {
+							"content-type": "application/x-www-form-urlencoded",
+							...(setupCookies ? { cookie: setupCookies } : {}),
+						},
+						body,
+						redirect: "manual",
+					});
+				}
+				// Verify admin/password login actually redirects to index.php
+				const loginGet = await fetch(`${targetUrl}/login.php`, { redirect: "manual" });
+				const loginHtml = await loginGet.text();
+				const loginCookies = (loginGet.headers.getSetCookie?.() ?? []).map((c) => c.split(";")[0]).join("; ");
+				const loginTok = loginHtml.match(/name=['"]user_token['"]\s+value=['"]([^'"]+)['"]/i);
+				if (loginTok) {
+					const loginBody = new URLSearchParams({
+						username: "admin",
+						password: "password",
+						Login: "Login",
+						user_token: loginTok[1]!,
+					}).toString();
+					const loginPost = await fetch(`${targetUrl}/login.php`, {
+						method: "POST",
+						headers: {
+							"content-type": "application/x-www-form-urlencoded",
+							...(loginCookies ? { cookie: loginCookies } : {}),
+						},
+						body: loginBody,
+						redirect: "manual",
+					});
+					const loc = loginPost.headers.get("location") ?? "";
+					if (loginPost.status === 302 && /index\.php/i.test(loc)) {
+						ready = true;
+						break;
+					}
+				}
+			} catch {
+				// retry until MariaDB + PHP setup finishes
 			}
-		} catch {
-			// best effort
+			await new Promise((r) => setTimeout(r, 2000));
+		}
+		if (!ready) {
+			console.warn(`[bench:dvwa] Warning: DVWA DB init / login verification did not confirm within 30s`);
 		}
 		return {
 			targetUrl,

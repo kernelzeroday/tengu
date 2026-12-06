@@ -17,8 +17,9 @@ import { createPiLlmJudge, loadPiModelConfig } from "./pi-config.ts";
 import { TenguSessionManager } from "./sessions.ts";
 import { startJsonRpcServer } from "./rpc.ts";
 import { startTenguTui } from "./tui.ts";
+import { discoverLogFiles, startTenguLogsTui } from "./logs-tui.ts";
 
-const BOOLEAN_FLAGS = new Set(["bg", "json", "auto-approve", "exclude", "help", "h", "http-probe"]);
+const BOOLEAN_FLAGS = new Set(["bg", "json", "auto-approve", "exclude", "help", "h", "http-probe", "plain", "list"]);
 
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
 	const positional: string[] = [];
@@ -121,7 +122,7 @@ Usage:
   tengu archive export <taskId> [--out file] | validate <file> | restore <file>
   tengu usage <taskId>                            Show recorded token & cost breakdown by model
   tengu sync scopesentry --url <url> --key <key> --project <id> [--task id]
-  tengu logs [--lines N]                          Tail ~/.tengu/tengu.log
+  tengu logs [file] [--list] [--plain] [--lines N] Interactive live & historical run log viewer (plain tail if piped)
   tengu skills list                               List all 23 built-in security skills
   tengu vuln search <query> | sync-kev | sync-nvd | sync-ghsa  Search local vuln intel or sync feeds
 `);
@@ -135,6 +136,37 @@ async function main(): Promise<void> {
 	}
 
 	const tenguHome = process.env.TENGU_HOME || join(homedir(), ".tengu");
+	if (positional[0] === "logs") {
+		const targetFile = positional[1] || (typeof flags.file === "string" ? flags.file : undefined);
+		if (flags.list) {
+			const found = discoverLogFiles(tenguHome, targetFile);
+			if (flags.json) {
+				console.log(JSON.stringify(found, null, 2));
+			} else if (found.length === 0) {
+				console.log("No Tengu run logs found yet.");
+			} else {
+				for (const f of found) {
+					console.log(`${f.isLive ? "LIVE" : "OLD "}  ${f.label.padEnd(36)}  ${f.path}`);
+				}
+			}
+			return;
+		}
+		if (!flags.plain && process.stdout.isTTY && process.stdin.isTTY) {
+			await startTenguLogsTui({ tenguHome, initialFile: targetFile });
+		} else {
+			const found = discoverLogFiles(tenguHome, targetFile);
+			const logPath = targetFile ?? found[0]?.path ?? join(tenguHome, "tengu.log");
+			if (!existsSync(logPath)) {
+				console.log(`No log file yet at ${logPath}`);
+			} else {
+				const n = typeof flags.lines === "string" ? Number(flags.lines) : 60;
+				const lines = readFileSync(logPath, "utf8").trim().split("\n");
+				console.log(lines.slice(-n).join("\n"));
+			}
+		}
+		return;
+	}
+
 	const dbPath = typeof flags.db === "string" ? flags.db : process.env.TENGU_DB || join(tenguHome, "tengu.db");
 	const store = new SqliteTenguStore(dbPath);
 	const piConfig = loadPiModelConfig({
@@ -586,17 +618,6 @@ async function main(): Promise<void> {
 					console.log(JSON.stringify(res, null, 2));
 				} else {
 					printHelp();
-				}
-				break;
-			}
-			case "logs": {
-				const logPath = join(tenguHome, "tengu.log");
-				if (!existsSync(logPath)) {
-					console.log(`No log file yet at ${logPath}`);
-				} else {
-					const n = typeof flags.lines === "string" ? Number(flags.lines) : 60;
-					const lines = readFileSync(logPath, "utf8").trim().split("\n");
-					console.log(lines.slice(-n).join("\n"));
 				}
 				break;
 			}

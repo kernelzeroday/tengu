@@ -163,8 +163,9 @@ async function runSingleTrial(
 			}
 		}
 		try {
+			const liveLog = join(trialDir, "tengu.log");
 			const logSrc = join(isolatedHome, "tengu.log");
-			if (existsSync(logSrc)) writeFileSync(join(trialDir, "tengu.log"), readFileSync(logSrc));
+			if (!existsSync(liveLog) && existsSync(logSrc)) writeFileSync(liveLog, readFileSync(logSrc));
 			rmSync(isolatedHome, { recursive: true, force: true });
 		} catch {
 			// best effort
@@ -246,9 +247,18 @@ async function runSingleTrial(
 			env: { ...process.env, TENGU_HOME: isolatedHome },
 			stdio: ["ignore", "pipe", "pipe"],
 		});
+		const liveLogPath = join(trialDir, "tengu.log");
+		writeFileSync(liveLogPath, `[bench:${cfg.bench}] Started ${new Date().toISOString()} targets=${targetUrls}\n`, "utf8");
 		let stdout = "";
 		child.stdout.on("data", (d) => (stdout += d.toString()));
-		child.stderr.on("data", (d) => process.stderr.write(d));
+		child.stderr.on("data", (d) => {
+			process.stderr.write(d);
+			try {
+				appendFileSync(liveLogPath, d);
+			} catch {
+				// best effort
+			}
+		});
 
 		let timedOut = false;
 		const watchdog = setTimeout(() => {
