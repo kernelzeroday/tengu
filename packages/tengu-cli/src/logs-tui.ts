@@ -322,6 +322,14 @@ export async function startTenguLogsTui(opts: LogsTuiOptions): Promise<void> {
 					// ignore
 				}
 			}
+			// Stop the stdin stream staying in flowing mode after the data handler
+			// is detached — otherwise the event loop keeps alive and the process
+			// never fully exits after a clean `q`.
+			try {
+				stdin.pause();
+			} catch {
+				// ignore
+			}
 			stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
 			resolvePromise();
 		};

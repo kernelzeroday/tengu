@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { createTempDir } from "../../../test/helpers/mock-servers.ts";
@@ -57,6 +58,51 @@ test("Smoke: real PTY TUI renders alt-screen, handles /help, Esc, Tab, Kitty Shi
 		assert.ok(result.output.includes("\x1b[?1049h"), "Expected alt-screen entry sequence");
 		assert.ok(result.output.includes("\x1b[?1049l"), "Expected alt-screen restore sequence on exit");
 		assert.ok(result.output.includes("TENGU"), "Expected TENGU cockpit header in PTY output");
+	} finally {
+		tmp.cleanup();
+	}
+});
+
+test("Smoke: logs TUI exits cleanly on q (stdin must not keep the process alive)", () => {
+	const tmp = createTempDir("tengu-smoke-logs-pty-");
+	try {
+		const logDir = join(tmp.dir, ".tengu");
+		mkdirSync(logDir, { recursive: true });
+		writeFileSync(join(logDir, "tengu.log"), "2026-12-06T18:00:00Z [task_started] test run\n2026-12-06T18:00:01Z [worker_started] worker #1\n");
+		const spec = {
+			argv: [process.execPath, CLI_BIN, "logs"],
+			env: {
+				HOME: tmp.dir,
+				TENGU_HOME: logDir,
+				TERM: "xterm-256color",
+			},
+			cols: 100,
+			rows: 30,
+			timeout: 12,
+			steps: [
+				{ op: "wait_for", text: "TENGU LOGS", timeout: 5 },
+				{ op: "send", data: "q", afterMs: 900 },
+			],
+		};
+
+		const raw = execFileSync("python3", [PTY_DRIVER], {
+			input: JSON.stringify(spec),
+			encoding: "utf8",
+			timeout: 20_000,
+		});
+		const result = JSON.parse(raw) as {
+			exitCode: number | null;
+			output: string;
+			timedOut: boolean;
+			stepErrors: string[];
+		};
+
+		assert.deepEqual(result.stepErrors, [], `PTY step errors: ${result.stepErrors.join("; ")}`);
+		assert.equal(result.timedOut, false, "logs TUI should exit cleanly on q (not linger on stdin)");
+		assert.equal(result.exitCode, 0, `Expected exit code 0, got ${result.exitCode}`);
+		assert.ok(result.output.includes("\x1b[?1049h"), "Expected alt-screen entry sequence");
+		assert.ok(result.output.includes("\x1b[?1049l"), "Expected alt-screen restore sequence on exit");
+		assert.ok(result.output.includes("TENGU LOGS"), "Expected TENGU LOGS header in PTY output");
 	} finally {
 		tmp.cleanup();
 	}
