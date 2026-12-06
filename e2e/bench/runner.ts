@@ -36,6 +36,7 @@ function parseArgs(argv: string[]) {
 		list: boolean;
 		bench: string;
 		targets?: string[];
+		runs: number;
 		profile: "quick" | "standard" | "deep";
 		rounds?: number;
 		maxWorkers?: number;
@@ -49,6 +50,7 @@ function parseArgs(argv: string[]) {
 	} = {
 		list: false,
 		bench: "juiceshop",
+		runs: 1,
 		profile: "standard",
 		historyFile: join(__dirname, "history.jsonl"),
 	};
@@ -58,6 +60,8 @@ function parseArgs(argv: string[]) {
 		else if (a === "--bench" && argv[i + 1]) out.bench = argv[++i]!.toLowerCase();
 		else if (a === "--targets" && argv[i + 1]) {
 			out.targets = argv[++i]!.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+		} else if (a === "--runs" && argv[i + 1]) {
+			out.runs = Math.max(1, Number(argv[++i]) || 1);
 		} else if (a === "--profile" && argv[i + 1]) {
 			const p = argv[++i]!;
 			if (p === "quick" || p === "standard" || p === "deep") out.profile = p;
@@ -134,30 +138,17 @@ export function renderBenchMarkdown(
 	].join("\n") + "\n";
 }
 
-async function main() {
-	const cfg = parseArgs(process.argv.slice(2));
-	if (cfg.list) {
-		console.log("Available Tengu Benchmarks:");
-		console.log(`  - ${"composite".padEnd(12)} All targets live simultaneously in a single Tengu session (--targets a,b,c)`);
-		for (const [k, a] of Object.entries(BENCH_ADAPTERS)) {
-			console.log(`  - ${k.padEnd(12)} ${a.description} (${a.image})`);
-		}
-		return;
-	}
-	const isComposite = cfg.bench === "composite";
-	const selectedNames = isComposite
-		? (cfg.targets && cfg.targets.length > 0 ? cfg.targets : Object.keys(BENCH_ADAPTERS))
-		: [cfg.bench];
-	for (const name of selectedNames) {
-		if (!BENCH_ADAPTERS[name]) {
-			throw new Error(`Unknown benchmark "${name}". Available: composite, ${Object.keys(BENCH_ADAPTERS).join(", ")}`);
-		}
-	}
-
-	mkdirSync(cfg.outDir, { recursive: true, mode: 0o755 });
+async function runSingleTrial(
+	cfg: ReturnType<typeof parseArgs>,
+	selectedNames: string[],
+	isComposite: boolean,
+	trialDir: string,
+	portOffset: number,
+): Promise<{ oracle: BenchOracleResult; durationSec: number; findings: number }> {
+	mkdirSync(trialDir, { recursive: true, mode: 0o755 });
 	const isolatedHome = mkdtempSync(join(tmpdir(), `tengu-bench-${cfg.bench}-home-`));
 	chmodSync(isolatedHome, 0o755);
-	const basePort = 34000 + (process.pid % 3500);
+	const basePort = 34000 + ((process.pid + portOffset * 17) % 3500);
 	const liveTargets: Array<{ name: string; adapter: BenchAdapter; instance: BenchInstance }> = [];
 	let cleaned = false;
 
@@ -173,21 +164,23 @@ async function main() {
 		}
 		try {
 			const logSrc = join(isolatedHome, "tengu.log");
-			if (existsSync(logSrc)) writeFileSync(join(cfg.outDir, "tengu.log"), readFileSync(logSrc));
+			if (existsSync(logSrc)) writeFileSync(join(trialDir, "tengu.log"), readFileSync(logSrc));
 			rmSync(isolatedHome, { recursive: true, force: true });
 		} catch {
 			// best effort
 		}
 	};
 
-	process.on("SIGINT", () => {
+	const onSigInt = () => {
 		cleanup();
 		process.exit(130);
-	});
-	process.on("SIGTERM", () => {
+	};
+	const onSigTerm = () => {
 		cleanup();
 		process.exit(143);
-	});
+	};
+	process.on("SIGINT", onSigInt);
+	process.on("SIGTERM", onSigTerm);
 
 	try {
 		const spinResults = await Promise.allSettled(
@@ -242,7 +235,7 @@ async function main() {
 			"--max-turns",
 			String(cfg.maxTurns),
 			"--out",
-			cfg.outDir,
+			trialDir,
 			"--json",
 			"--auto-approve",
 		];
@@ -274,7 +267,7 @@ async function main() {
 		try {
 			summary = JSON.parse(stdout);
 		} catch {
-			const sp = join(cfg.outDir, "summary.json");
+			const sp = join(trialDir, "summary.json");
 			if (existsSync(sp)) summary = JSON.parse(readFileSync(sp, "utf8"));
 		}
 
@@ -341,8 +334,10 @@ async function main() {
 			].join("\n");
 			md = md.replace("## Solved (", `${table}\n## Solved (`);
 		}
-		writeFileSync(join(cfg.outDir, "bench-score.json"), JSON.stringify({ bench: cfg.bench, profile: cfg.profile, targets: liveTargets.map((t) => t.name), oracle, perTarget, summary }, null, 2));
-		writeFileSync(join(cfg.outDir, "bench-report.md"), md);
+		writeFileSync(join(trialDir, "bench-score.json"), JSON.stringify({ bench: cfg.bench, profile: cfg.profile, targets: liveTargets.map((t) => t.name), oracle, perTarget, summary }, null, 2));
+		writeFileSync(join(trialDir, "bench-report.md"), md);
+		const durationSec = Math.round((Number(summary?.durationMs ?? 0) / 1000) * 10) / 10;
+		const findingsCount = Array.isArray(summary?.findings) ? summary.findings.length : 0;
 		appendFileSync(
 			cfg.historyFile,
 			`${JSON.stringify({
@@ -352,18 +347,112 @@ async function main() {
 				profile: cfg.profile,
 				budget,
 				model: summary?.model ?? "unknown",
-				durationSec: Math.round((Number(summary?.durationMs ?? 0) / 1000) * 10) / 10,
+				durationSec,
 				pct: oracle.pct,
 				solved: `${oracle.solved}/${oracle.total}`,
 				maxDifficultySolved: oracle.maxDifficultySolved ?? null,
-				findings: Array.isArray(summary?.findings) ? summary.findings.length : 0,
+				findings: findingsCount,
 				toolErrors: Number(summary?.toolErrors ?? 0),
 			})}\n`,
 		);
 		console.log("\n" + md);
+		return { oracle, durationSec, findings: findingsCount };
 	} finally {
+		process.off("SIGINT", onSigInt);
+		process.off("SIGTERM", onSigTerm);
 		cleanup();
 	}
+}
+
+async function main() {
+	const cfg = parseArgs(process.argv.slice(2));
+	if (cfg.list) {
+		console.log("Available Tengu Benchmarks:");
+		console.log(`  - ${"composite".padEnd(12)} All targets live simultaneously in a single Tengu session (--targets a,b,c)`);
+		for (const [k, a] of Object.entries(BENCH_ADAPTERS)) {
+			console.log(`  - ${k.padEnd(12)} ${a.description} (${a.image})`);
+		}
+		return;
+	}
+	const isComposite = cfg.bench === "composite";
+	const selectedNames = isComposite
+		? (cfg.targets && cfg.targets.length > 0 ? cfg.targets : Object.keys(BENCH_ADAPTERS))
+		: [cfg.bench];
+	for (const name of selectedNames) {
+		if (!BENCH_ADAPTERS[name]) {
+			throw new Error(`Unknown benchmark "${name}". Available: composite, ${Object.keys(BENCH_ADAPTERS).join(", ")}`);
+		}
+	}
+
+	if (cfg.runs === 1) {
+		await runSingleTrial(cfg, selectedNames, isComposite, cfg.outDir, 0);
+		return;
+	}
+
+	mkdirSync(cfg.outDir, { recursive: true, mode: 0o755 });
+	const trials: Array<{ run: number; oracle: BenchOracleResult; durationSec: number; findings: number }> = [];
+	for (let r = 1; r <= cfg.runs; r++) {
+		console.error(`\n[bench:${cfg.bench}] ═══ Batch Trial ${r}/${cfg.runs} ═══`);
+		const trialDir = join(cfg.outDir, `run-${r}`);
+		const res = await runSingleTrial(cfg, selectedNames, isComposite, trialDir, r);
+		trials.push({ run: r, ...res });
+	}
+
+	// Aggregate pass@1 (mean) & pass@K (union solved across all K runs)
+	const hitCounts = new Map<string, { item: BenchOracleItem; hits: number }>();
+	for (const t of trials) {
+		for (const item of t.oracle.items) {
+			const cur = hitCounts.get(item.id) ?? { item, hits: 0 };
+			if (item.solved) cur.hits++;
+			hitCounts.set(item.id, cur);
+		}
+	}
+	const allUnique = [...hitCounts.values()];
+	const totalItems = allUnique.length;
+	const passAtKSolved = allUnique.filter((x) => x.hits >= 1);
+	const consistentSolved = allUnique.filter((x) => x.hits === cfg.runs);
+	const passAtKPct = totalItems > 0 ? Math.round((passAtKSolved.length / totalItems) * 1000) / 10 : 0;
+	const passAt1MeanPct = Math.round((trials.reduce((s, t) => s + t.oracle.pct, 0) / trials.length) * 10) / 10;
+	const bestSingle = trials.reduce((b, t) => (t.oracle.pct > b.oracle.pct ? t : b), trials[0]!);
+	const maxStar = passAtKSolved.reduce((m, x) => Math.max(m, x.item.difficulty ?? 0), 0);
+
+	const summaryMd = [
+		`# Tengu Bench pass@${cfg.runs} Report — ${cfg.bench} (${cfg.profile})`,
+		``,
+		`- **Trials:** ${cfg.runs} sequential fresh runs`,
+		`- **pass@1 (mean):** **${passAt1MeanPct}%** (best single run: Run #${bestSingle.run} at ${bestSingle.oracle.solved}/${bestSingle.oracle.total} = ${bestSingle.oracle.pct}%)`,
+		`- **pass@${cfg.runs} (union):** **${passAtKSolved.length} / ${totalItems} (${passAtKPct}%)**`,
+		`- **Consistent (${cfg.runs}/${cfg.runs}):** ${consistentSolved.length} items`,
+		...(maxStar > 0 ? [`- **Max Difficulty Solved (pass@${cfg.runs}):** **${maxStar}★**`] : []),
+		``,
+		`## Per-Trial Results`,
+		`| Trial | Solved | Recall % | Findings | Duration |`,
+		`|---|---:|---:|---:|---:|`,
+		...trials.map((t) => `| Run #${t.run} | ${t.oracle.solved}/${t.oracle.total} | ${t.oracle.pct}% | ${t.findings} | ${t.durationSec}s |`),
+		``,
+		`## Solved in pass@${cfg.runs} (${passAtKSolved.length})`,
+		...passAtKSolved
+			.sort((a, b) => b.hits - a.hits || (b.item.difficulty ?? 0) - (a.item.difficulty ?? 0))
+			.map((x) => `- **(${x.hits}/${cfg.runs})** [${x.item.category}]${x.item.difficulty ? ` (${x.item.difficulty}★)` : ""} ${x.item.name} (\`${x.item.id}\`)`),
+	].join("\n") + "\n";
+
+	writeFileSync(join(cfg.outDir, "pass-at-k-report.md"), summaryMd);
+	writeFileSync(
+		join(cfg.outDir, "pass-at-k.json"),
+		JSON.stringify({
+			bench: cfg.bench,
+			profile: cfg.profile,
+			runs: cfg.runs,
+			passAt1MeanPct,
+			passAtKPct,
+			passAtKSolved: passAtKSolved.length,
+			totalItems,
+			consistentCount: consistentSolved.length,
+			maxStar,
+			trials: trials.map((t) => ({ run: t.run, solved: t.oracle.solved, total: t.oracle.total, pct: t.oracle.pct, findings: t.findings, durationSec: t.durationSec })),
+		}, null, 2),
+	);
+	console.log("\n" + summaryMd);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
