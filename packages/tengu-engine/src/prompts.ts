@@ -18,19 +18,24 @@ function getCachedHostToolsPrompt(): string {
 const HOST_TOPOLOGY_FACT =
 	"Host topology: operator host is NAT behind a VPN — no public IP is available for a reverse-shell sink. /dev/tcp or /dev/udp socket probes against declared in-scope target hosts are benign reads and are fine; do NOT dispatch real reverse-shell payloads (e.g. msfvenom reverse_tcp / ms f post reverse modules) expecting an inbound sink. Use plain probes (nc, httpx_probe, bash handle capture) or `listener_start` (ask-gated) only when an OOB listener is genuinely needed.";
 
+export interface PlannerPromptContext {
+	honeypotBlock?: string;
+}
+
 export interface WorkerPromptContext {
 	hypothesis?: string;
 	successCriteria?: string;
 	existingFindings?: Finding[];
 	siblingIntents?: Array<{ id: number; summary: string }>;
 	runDir?: string;
+	honeypotBlock?: string;
 }
 
 /**
  * 1:1 English TypeScript adaptation of ARTEX/Pojun `plannerDefaultTmpl` +
  * `coverageMatrixPlannerGuidance` + `execFacePlannerGuidance`.
  */
-export function buildPlannerPrompt(task: Task): string {
+export function buildPlannerPrompt(task: Task, ctx: PlannerPromptContext = {}): string {
 	return [
 		"You are the Tengu Strategic Planner for an authorized security assessment.",
 		`Task #${task.id}: ${task.name}`,
@@ -74,6 +79,7 @@ export function buildPlannerPrompt(task: Task): string {
 		ENGAGEMENT_FRAMING,
 		"",
 		HOST_TOPOLOGY_FACT,
+		...(ctx.honeypotBlock ? ["", ctx.honeypotBlock] : []),
 		"",
 		formatSkillIndex(),
 	]
@@ -163,6 +169,7 @@ export function buildWorkerPrompt(
 		IMPACT_VERIFICATION_GUIDANCE,
 		"",
 		HOST_TOPOLOGY_FACT,
+		...(ctx.honeypotBlock ? ["", ctx.honeypotBlock] : []),
 		"",
 		getCachedHostToolsPrompt(),
 	].join("\n");

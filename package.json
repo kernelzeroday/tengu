@@ -14,7 +14,7 @@
     "build": "npm run build:pi && npm run build:tengu",
     "test:tengu": "node --test packages/tengu-store/test/*.test.ts packages/tengu-intercept/test/*.test.ts packages/tengu-ops/test/*.test.ts packages/tengu-engine/test/*.test.ts packages/tengu-cli/test/*.test.ts",
     "tengu": "node packages/tengu-cli/dist/cli.js",
-    "test:unit": "node --test packages/tengu-store/test/store.test.ts packages/tengu-intercept/test/intercept.test.ts packages/tengu-ops/test/ops.test.ts packages/tengu-engine/test/engine.test.ts packages/tengu-cli/test/cli.test.ts packages/tengu-cli/test/console.test.ts",
+    "test:unit": "node --test packages/tengu-store/test/store.test.ts packages/tengu-intercept/test/intercept.test.ts packages/tengu-ops/test/ops.test.ts packages/tengu-engine/test/engine.test.ts packages/tengu-engine/test/honeypot.test.ts packages/tengu-cli/test/cli.test.ts packages/tengu-cli/test/console.test.ts",
     "test:negative": "node --test packages/tengu-*/test/*.negative.test.ts",
     "test:property": "node --test packages/tengu-*/test/*.property.test.ts",
     "test:smoke": "node --test packages/tengu-cli/test/smoke.*.test.ts",

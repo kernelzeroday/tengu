@@ -4,6 +4,7 @@ export * from "./coldgraph.ts";
 export * from "./compaction.ts";
 export * from "./dimension.ts";
 export * from "./finding-curator.ts";
+export * from "./honeypot.ts";
 export * from "./hygiene-pacing.ts";
 export * from "./live-status.ts";
 export * from "./llm-pool.ts";

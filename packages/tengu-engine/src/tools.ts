@@ -31,7 +31,7 @@ import {
 	ScriptWorkspace,
 	VulnIntelService,
 } from "@tengu/ops";
-import { checkTargetScope, type AssetKind, type Finding, type InterceptAction, type InterceptClass, type Severity, type TenguStore } from "@tengu/store";
+import { checkTargetScope, type AssetKind, type AssetNode, type Finding, type InterceptAction, type InterceptClass, type Severity, type TenguStore } from "@tengu/store";
 import { dispatchChainIntent } from "./chain.ts";
 import { checkDimensionZeroYield, inferDimension, normalizeDimension } from "./dimension.ts";
 import { fallbackCurateFinding, type FindingCuratorFn } from "./finding-curator.ts";
@@ -82,6 +82,8 @@ export interface TenguToolContext {
 	findingCurator?: FindingCuratorFn;
 	/** Optional callback fired whenever a finding is created or merged (used for live sibling sync). */
 	onFindingRecorded?: (finding: Finding, merged: boolean, reason?: string) => void;
+	/** Optional callback fired whenever assets are inserted via insert_assets (used for lazy honeypot assessment). */
+	onAssetsInserted?: (assets: AssetNode[]) => void;
 	/** Optional extra tools (e.g. from McpToolBridge) exposed to Planner, Worker, and Chat agents. */
 	extraTools?: AgentTool<any>[];
 	/** Optional directory containing custom `<id>/SKILL.md` playbooks. */
@@ -798,6 +800,7 @@ export class TenguToolSet {
 				}));
 				const inserted = this.ctx.store.upsertAssets(items);
 				new AssetEnricher(this.ctx.store, { httpProbe: this.ctx.httpAutoProbe }).enrichInBackground(inserted);
+				this.ctx.onAssetsInserted?.(inserted);
 				return ok({ count: inserted.length, assets: inserted });
 			},
 		);

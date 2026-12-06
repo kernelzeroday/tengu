@@ -18,6 +18,14 @@ import { buildColdDigest } from "./coldgraph.ts";
 import { compactAgentMessages } from "./compaction.ts";
 import { AttackDimensions, inferDimension, normalizeDimension } from "./dimension.ts";
 import { createLlmFindingCurator } from "./finding-curator.ts";
+import {
+	buildHoneypotNudges,
+	buildHoneypotPromptBlock,
+	createLlmHoneypotAssessor,
+	HoneypotAssessmentManager,
+	type HoneypotGatherFn,
+	type HoneypotRunCallbacks,
+} from "./honeypot.ts";
 import { renderBacklogHygiene, renderPacingGuidance } from "./hygiene-pacing.ts";
 import { detectRefusal, LlmPool } from "./llm-pool.ts";
 import { type LiveAgentStatus, type LiveTaskStatusSnapshot, writeLiveStatusSnapshot } from "./live-status.ts";
@@ -99,6 +107,10 @@ export interface TenguOrchestratorOptions {
 	customSkillsDir?: string;
 	/** Enable automatic HTTP/HTTPS probing on newly inserted assets. */
 	httpAutoProbe?: boolean;
+	/** Enable bounded honeypot-awareness preflight & lazy assessment (default: true). */
+	honeypotPreflight?: boolean;
+	/** Optional gatherer override for honeypot assessment (primarily for tests). */
+	honeypotGatherFn?: HoneypotGatherFn;
 }
 
 interface TaskRunControl {
@@ -143,6 +155,8 @@ export class TenguOrchestrator {
 	private extraTools: AgentTool<any>[];
 	private readonly customSkillsDir?: string;
 	private readonly httpAutoProbe?: boolean;
+	private readonly honeypotPreflightEnabled: boolean;
+	private readonly honeypotManager: HoneypotAssessmentManager;
 
 	public readonly evidence: EvidenceStore;
 	public readonly listeners: ListenerManager;
@@ -262,6 +276,8 @@ export class TenguOrchestrator {
 		this.extraTools = options.extraTools ?? [];
 		this.customSkillsDir = options.customSkillsDir;
 		this.httpAutoProbe = options.httpAutoProbe;
+		this.honeypotPreflightEnabled = options.honeypotPreflight ?? true;
+		this.honeypotManager = new HoneypotAssessmentManager({ gatherFn: options.honeypotGatherFn });
 	}
 
 	setExtraTools(tools: AgentTool<any>[]): void {
@@ -657,6 +673,15 @@ export class TenguOrchestrator {
 					});
 				}
 			},
+			onAssetsInserted: (inserted) => {
+				if (!this.honeypotPreflightEnabled || inserted.length === 0) return;
+				void this.honeypotManager
+					.scheduleLazyAssessment(this.store, taskId, inserted, {
+						...this.buildHoneypotCallbacks(taskId),
+						perHostBudgetMs: 15_000,
+					})
+					.catch(() => {});
+			},
 			extraTools: this.extraTools,
 			customSkillsDir: this.customSkillsDir,
 			httpAutoProbe: this.httpAutoProbe,
@@ -681,6 +706,51 @@ export class TenguOrchestrator {
 			timestamp: Date.now(),
 		});
 		return true;
+	}
+
+	private buildHoneypotCallbacks(taskId: number): HoneypotRunCallbacks {
+		const endpoint = this.pool.select();
+		const llmAssess = endpoint
+			? createLlmHoneypotAssessor({ model: endpoint.model, apiKey: endpoint.apiKey, timeoutMs: 8_000 })
+			: undefined;
+		return {
+			llmAssess,
+			isCancelled: () => {
+				const ctrl = this.taskControls.get(taskId);
+				return Boolean(ctrl?.stopped);
+			},
+			onFindingRecorded: (finding) => {
+				this.emit(
+					"finding_reported",
+					taskId,
+					`Recorded Finding #${finding.id} [${finding.severity.toUpperCase()}] ${finding.title}`,
+					{ data: { findingId: finding.id, merged: false, vulnClass: "honeypot" } },
+				);
+			},
+			onSuspiciousAssessment: (assessment, finding) => {
+				const guidance = assessment.routeGuidance[0] ?? "Expect deceptive/static replies and verify independently.";
+				const steerText = `[Honeypot Advisory] Host ${assessment.host} rated ${assessment.verdict} (score ${assessment.score.toFixed(2)}, conf ${assessment.confidence.toFixed(2)})${finding ? ` — Finding #${finding.id}` : ""}. ${guidance}`;
+				for (const worker of this.activeWorkers.values()) {
+					worker.steer({
+						role: "user",
+						content: [{ type: "text", text: steerText }],
+						timestamp: Date.now(),
+					});
+				}
+				if (assessment.verdict === "likely-honeypot" || (finding && finding.severity !== "info" && finding.severity !== "low")) {
+					void this.notifier
+						.dispatch({
+							type: "finding_created",
+							severity: finding?.severity ?? "medium",
+							title: `Honeypot awareness: ${assessment.host} (${assessment.verdict})`,
+							body: `${steerText}\n${assessment.evidence.slice(0, 3).join("; ")}`,
+							taskId,
+							metadata: { host: assessment.host, score: assessment.score, verdict: assessment.verdict },
+						})
+						.catch(() => {});
+				}
+			},
+		};
 	}
 
 	/**
@@ -821,6 +891,7 @@ export class TenguOrchestrator {
 			assets: this.store.listAssets({ taskId }).length,
 		};
 		let activeEndpointId: string | null = null;
+		let runFinished = false;
 		const inFlight = new Map<number, { summary: string; promise: Promise<void> }>();
 
 		const fillWorkerSlots = () => {
@@ -847,6 +918,17 @@ export class TenguOrchestrator {
 
 		try {
 			await this.bootstrapInitialRecon(taskId);
+			if (this.honeypotPreflightEnabled) {
+				const cb = this.buildHoneypotCallbacks(taskId);
+				void this.honeypotManager
+					.runPreflight(this.store, taskId, {
+						...cb,
+						isCancelled: () => runFinished || Boolean(cb.isCancelled?.()),
+						totalBudgetMs: 30_000,
+						perHostBudgetMs: 15_000,
+					})
+					.catch(() => {});
+			}
 			for (let round = 1; round <= HARD_MAX_ROUNDS; round++) {
 				if (ctrl.maxRounds > 0 && round > ctrl.maxRounds) break;
 				if (!(await this.waitIfPaused(taskId))) break;
@@ -865,7 +947,9 @@ export class TenguOrchestrator {
 				const planner = this.createGuardedAgent({
 					taskId,
 					role: `planner-r${round}`,
-					systemPrompt: buildPlannerPrompt(freshTask),
+					systemPrompt: buildPlannerPrompt(freshTask, {
+						honeypotBlock: buildHoneypotPromptBlock(this.store, taskId),
+					}),
 					tools: plannerTools.plannerTools(),
 					model: endpoint.model,
 					apiKey: endpoint.apiKey,
@@ -877,7 +961,7 @@ export class TenguOrchestrator {
 				const findingsNoEvidence = findings.filter((f) => f.evidenceIds.length === 0).length;
 				const highCritCount = findings.filter((f) => f.severity === "high" || f.severity === "critical").length;
 				const authProfiles = this.store.listAuthProfiles(taskId);
-				const nudges: string[] = [];
+				const nudges: string[] = [...buildHoneypotNudges(this.store, taskId)];
 				if (freshTask.coverageEnabled && cov.untested > 0) {
 					nudges.push(`Coverage nudge: ${cov.untested}/${cov.total} assets are still untested.`);
 				}
@@ -1124,6 +1208,8 @@ export class TenguOrchestrator {
 			this.emit("error", taskId, msg);
 			throw err;
 		} finally {
+			runFinished = true;
+			this.honeypotManager.clearTask(taskId);
 			this.taskControls.delete(taskId);
 			if (this.taskControls.size === 0) {
 				this.jobs.stopAll();
@@ -1162,6 +1248,7 @@ export class TenguOrchestrator {
 				existingFindings,
 				siblingIntents,
 				runDir,
+				honeypotBlock: buildHoneypotPromptBlock(this.store, task.id),
 			}),
 			tools: toolSet.workerTools(),
 			model: endpoint.model,
