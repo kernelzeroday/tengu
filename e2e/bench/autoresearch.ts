@@ -19,6 +19,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildFailureAutopsy } from "./autopsy.ts";
 import {
 	appendLeaderboardEntry,
 	computeFitness,
@@ -31,15 +32,19 @@ import { evaluateWithTeacher } from "./teacher-gate.ts";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "../..");
 const RUNNER = join(__dirname, "runner.ts");
+const PROMPTS_FILE = join(ROOT, "packages/tengu-engine/src/prompts.ts");
+const MAX_PROMPT_LINES = 220;
 
 function parseArgs(argv: string[]) {
 	const cfg = {
 		leaseHours: 4,
 		bench: "composite",
 		targets: "juiceshop,dvwa,vampi",
+		valTargets: "dvga,webgoat",
 		profile: "quick" as "quick" | "standard" | "deep",
 		runs: 3,
 		screenRuns: 1,
+		maxPromptLines: MAX_PROMPT_LINES,
 		teacherModel: "neon",
 		championBranch: "bench/champion",
 		dryRun: false,
@@ -48,7 +53,9 @@ function parseArgs(argv: string[]) {
 		const a = argv[i]!;
 		if (a === "--lease-hours" && argv[i + 1]) cfg.leaseHours = Math.max(0.25, Number(argv[++i]) || 4);
 		else if (a === "--bench" && argv[i + 1]) cfg.bench = argv[++i]!;
-		else if (a === "--targets" && argv[i + 1]) cfg.targets = argv[++i]!;
+		else if ((a === "--targets" || a === "--train-targets") && argv[i + 1]) cfg.targets = argv[++i]!;
+		else if (a === "--val-targets" && argv[i + 1]) cfg.valTargets = argv[++i]!;
+		else if (a === "--max-prompt-lines" && argv[i + 1]) cfg.maxPromptLines = Math.max(100, Number(argv[++i]) || MAX_PROMPT_LINES);
 		else if (a === "--profile" && argv[i + 1]) cfg.profile = argv[++i] as typeof cfg.profile;
 		else if (a === "--runs" && argv[i + 1]) cfg.runs = Math.max(1, Number(argv[++i]) || 3);
 		else if (a === "--screen-runs" && argv[i + 1]) cfg.screenRuns = Math.max(1, Number(argv[++i]) || 1);
@@ -63,7 +70,7 @@ function git(args: string[]): string {
 	return execFileSync("git", args, { cwd: ROOT, encoding: "utf8" }).trim();
 }
 
-function runBenchPassAtK(cfg: ReturnType<typeof parseArgs>, runs: number, outDir: string) {
+function runBenchPassAtK(cfg: ReturnType<typeof parseArgs>, runs: number, outDir: string, targetsOverride?: string) {
 	mkdirSync(outDir, { recursive: true });
 	const args = [
 		RUNNER,
@@ -76,8 +83,9 @@ function runBenchPassAtK(cfg: ReturnType<typeof parseArgs>, runs: number, outDir
 		"--out",
 		outDir,
 	];
-	if (cfg.bench === "composite" && cfg.targets) {
-		args.push("--targets", cfg.targets);
+	const targetStr = targetsOverride ?? cfg.targets;
+	if (cfg.bench === "composite" && targetStr) {
+		args.push("--targets", targetStr);
 	}
 	execFileSync(process.execPath, args, { cwd: ROOT, stdio: "inherit" });
 	if (runs === 1) {
@@ -137,11 +145,12 @@ async function main() {
 		git(["checkout", cfg.championBranch]);
 	}
 
+	let lastChampionDir = join(workRoot, "baseline");
 	const entries = loadLeaderboard();
 	let championEntry = entries.filter((e) => e.branch === cfg.championBranch).slice(-1)[0] ?? null;
 	if (!championEntry) {
 		console.error(`[autoresearch] Evaluating baseline champion on ${cfg.championBranch}...`);
-		const metrics = runBenchPassAtK(cfg, cfg.runs, join(workRoot, "baseline"));
+		const metrics = runBenchPassAtK(cfg, cfg.runs, lastChampionDir);
 		const fitness = computeFitness(metrics);
 		championEntry = {
 			id: `base-${Date.now()}`,
@@ -168,14 +177,20 @@ async function main() {
 		console.error(`\n[autoresearch] ═══ Iteration ${iter} (${expBranch}) ═══`);
 		git(["checkout", "-b", expBranch, cfg.championBranch]);
 
-		// Step 1: Ask local reviewer (Pi/agy or operator-configured proposer) to propose 1 atomic improvement
+		// Step 1: Extract Failure Autopsy from champion's last run & ask proposer for 1 atomic improvement
 		const iterDir = join(workRoot, `iter-${iter}`);
 		mkdirSync(iterDir, { recursive: true });
+		const autopsy = buildFailureAutopsy(lastChampionDir);
+		const curPromptLines = existsSync(PROMPTS_FILE) ? readFileSync(PROMPTS_FILE, "utf8").split("\n").length : 0;
 		const proposerPrompt = [
 			`You are improving Tengu's autonomous pentesting harness/prompts on branch ${expBranch}.`,
-			`Current champion metrics: pass@1=${championEntry.passAt1MeanPct}%, pass@${cfg.runs}=${championEntry.passAtKPct}%, maxStar=${championEntry.maxStar}★, duration=${championEntry.medianDurationSec}s.`,
+			`Current champion metrics (Train): pass@1=${championEntry.passAt1MeanPct}%, pass@${cfg.runs}=${championEntry.passAtKPct}%, maxStar=${championEntry.maxStar}★, duration=${championEntry.medianDurationSec}s.`,
+			`Prompt size budget: packages/tengu-engine/src/prompts.ts is currently ${curPromptLines} lines (HARD CAP: ${cfg.maxPromptLines} lines — compress/replace rather than bloating).`,
 			teacherHint ? `Teacher guidance from previous iteration: ${teacherHint}` : "",
-			`Make ONE small, clean, general-purpose improvement to packages/tengu-engine/src/prompts.ts, orchestrator.ts, or tools.ts (never hardcode target names). Do not touch tests unless adding a unit test for your change.`,
+			"",
+			autopsy.summaryMarkdown,
+			"",
+			`Make ONE small, clean, general-purpose improvement to packages/tengu-engine/src/prompts.ts, orchestrator.ts, or tools.ts addressing an observed root cause above (never hardcode target names).`,
 		]
 			.filter(Boolean)
 			.join("\n");
@@ -197,7 +212,14 @@ async function main() {
 			continue;
 		}
 
-		// Step 2: Build & unit-test gate (must be 100% green)
+		// Step 2: Hard gates — Prompt size ceiling + build + unit tests
+		const nextPromptLines = existsSync(PROMPTS_FILE) ? readFileSync(PROMPTS_FILE, "utf8").split("\n").length : 0;
+		if (nextPromptLines > cfg.maxPromptLines) {
+			console.error(`[autoresearch] Iter ${iter} exceeded prompt size ceiling (${nextPromptLines} > ${cfg.maxPromptLines} lines) — rolling back.`);
+			git(["reset", "--hard", cfg.championBranch]);
+			git(["checkout", cfg.championBranch]);
+			continue;
+		}
 		try {
 			execFileSync("npm", ["run", "build:tengu"], { cwd: ROOT, stdio: "inherit" });
 			execFileSync("npm", ["run", "test:tengu"], { cwd: ROOT, stdio: "inherit" });
@@ -212,22 +234,31 @@ async function main() {
 		git(["commit", "-m", `exp(autoresearch): iteration ${iter} candidate`]);
 		const candCommit = git(["rev-parse", "HEAD"]);
 
-		// Step 3: Fast pass@1 screen -> full pass@K confirmation
-		const screenMetrics = runBenchPassAtK(cfg, cfg.screenRuns, join(iterDir, "screen"));
+		// Step 3: Fast pass@1 screen -> full pass@K confirmation -> optional held-out validation
+		const screenDir = join(iterDir, "screen");
+		const screenMetrics = runBenchPassAtK(cfg, cfg.screenRuns, screenDir);
 		const screenFitness = computeFitness(screenMetrics);
 		let finalMetrics = screenMetrics;
 		let finalRuns = cfg.screenRuns;
+		let finalDir = screenDir;
 		if (cfg.runs > cfg.screenRuns && screenFitness >= championEntry.fitness - 2.0) {
-			finalMetrics = runBenchPassAtK(cfg, cfg.runs, join(iterDir, "confirm"));
+			finalDir = join(iterDir, "confirm");
+			finalMetrics = runBenchPassAtK(cfg, cfg.runs, finalDir);
 			finalRuns = cfg.runs;
 		}
 		const candFitness = computeFitness(finalMetrics);
+
+		let valMetrics: Record<string, unknown> | null = null;
+		if (cfg.bench === "composite" && cfg.valTargets.trim() && candFitness >= championEntry.fitness) {
+			console.error(`[autoresearch] Running held-out validation on (${cfg.valTargets})...`);
+			valMetrics = runBenchPassAtK(cfg, 1, join(iterDir, "validation"), cfg.valTargets);
+		}
 
 		// Step 4: Teacher Gate (agy -p --model neon, once per pass)
 		const verdict = evaluateWithTeacher({
 			diff: git(["diff", `${cfg.championBranch}..HEAD`]),
 			championMetrics: { ...championEntry },
-			candidateMetrics: { ...finalMetrics, fitness: candFitness },
+			candidateMetrics: { ...finalMetrics, fitness: candFitness, ...(valMetrics ? { heldOutValidation: valMetrics } : {}) },
 			teacherModel: cfg.teacherModel,
 		});
 		teacherHint = verdict.nextHint;
@@ -261,6 +292,7 @@ async function main() {
 			git(["checkout", cfg.championBranch]);
 			git(["merge", "--ff-only", expBranch]);
 			championEntry = { ...candEntry, branch: cfg.championBranch };
+			lastChampionDir = finalDir;
 		} else if (verdict.decision === "fork") {
 			const forkName = `exp/methodology-${iter}-${candCommit.slice(0, 7)}`;
 			git(["branch", "-m", expBranch, forkName]);
