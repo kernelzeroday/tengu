@@ -194,6 +194,7 @@ async function main(): Promise<void> {
 	);
 
 	let tuiApp: ReturnType<typeof startTenguTui> | null = null;
+	let headlessEventHook: ((ev: { type: string; taskId: number; message: string; data?: unknown }) => void) | null = null;
 	const orchestrator = new TenguOrchestrator({
 		store,
 		intercept,
@@ -203,6 +204,7 @@ async function main(): Promise<void> {
 		logFilePath: join(tenguHome, "tengu.log"),
 		onEvent: (ev) => {
 			if (tuiApp) tuiApp.pushEvent(ev);
+			if (headlessEventHook) headlessEventHook(ev);
 			if ((positional[0] === "task" && positional[1] === "run") || flags.p || flags.print) {
 				console.error(`[${ev.timestamp}] [${ev.type}] ${ev.message}`);
 			}
@@ -298,6 +300,58 @@ async function main(): Promise<void> {
 				return;
 			}
 
+			const sessionMgr = new TenguSessionManager(tenguHome);
+			const modelLabel = piConfig.active ? `${piConfig.active.provider}/${piConfig.active.model.id}` : "";
+			const session = sessionMgr.createSession({
+				title: task.name,
+				taskId: task.id,
+				model: modelLabel,
+				cwd: process.cwd(),
+			});
+			let lastMsgId: string | null = sessionMgr.appendMessage(
+				session.header.id,
+				{ role: "user", content: [{ type: "text", text: printPrompt }] },
+				null,
+			).id;
+			headlessEventHook = (ev) => {
+				if (ev.taskId !== task.id) return;
+				if (ev.type === "runtime_configured") {
+					const payload = (ev.data ?? {}) as { patch?: Record<string, unknown> };
+					lastMsgId = sessionMgr.appendMessage(
+						session.header.id,
+						{
+							role: "assistant",
+							model: modelLabel || undefined,
+							content: [
+								{ type: "toolCall", name: "configure_task", arguments: payload.patch ?? {} },
+								{ type: "text", text: ev.message },
+							],
+						},
+						lastMsgId,
+					).id;
+				} else if (ev.type === "planner_statement") {
+					lastMsgId = sessionMgr.appendMessage(
+						session.header.id,
+						{
+							role: "assistant",
+							model: modelLabel || undefined,
+							content: [{ type: "text", text: ev.message }],
+						},
+						lastMsgId,
+					).id;
+				} else if (ev.type === "finding_reported") {
+					lastMsgId = sessionMgr.appendMessage(
+						session.header.id,
+						{
+							role: "assistant",
+							model: modelLabel || undefined,
+							content: [{ type: "text", text: ev.message }],
+						},
+						lastMsgId,
+					).id;
+				}
+			};
+
 			const statusFile = getStatusFilePath(tenguHome, task.id);
 			const startedAt = Date.now();
 			const stopHandler = () => {
@@ -314,8 +368,9 @@ async function main(): Promise<void> {
 				const usage = store.getTaskUsageBreakdown(task.id);
 				const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
 				const activeAgents = snap?.agents.map((a) => `${a.role}:${a.phase}${a.currentTool ? `(${a.currentTool})` : ""}`).join(",") || "idle";
+				const roundMax = snap && snap.maxRounds > 0 ? String(snap.maxRounds) : "auto";
 				console.error(
-					`[telemetry ${elapsedSec}s] round=${snap?.round ?? 0}/${maxRounds} status=${snap?.status ?? "init"} agents=[${activeAgents}] tokens=${usage.totalTokens} liveTok=${snap?.totalTokensGenerated ?? 0} (${snap?.tokensPerSec ?? 0}t/s) assets=${cov.total} findings=${ov.findings.length}`,
+					`[telemetry ${elapsedSec}s] round=${snap?.round ?? 0}/${roundMax} status=${snap?.status ?? "init"} agents=[${activeAgents}] tokens=${usage.totalTokens} liveTok=${snap?.totalTokensGenerated ?? 0} (${snap?.tokensPerSec ?? 0}t/s) assets=${cov.total} findings=${ov.findings.length}`,
 				);
 			}, 2500);
 			pollTimer.unref?.();
@@ -323,6 +378,7 @@ async function main(): Promise<void> {
 			try {
 				await orchestrator.runTask(task.id, { maxRounds });
 			} finally {
+				headlessEventHook = null;
 				clearInterval(pollTimer);
 				process.off("SIGINT", stopHandler);
 				process.off("SIGTERM", stopHandler);
@@ -333,22 +389,51 @@ async function main(): Promise<void> {
 			const usage = store.getTaskUsageBreakdown(task.id);
 			const approvals = store.listApprovalRequests({ taskId: task.id });
 			const traces = store.listWorkerTraces({ taskId: task.id, limit: 500 });
+			const narrative = orchestrator.getRunNarrative(task.id);
 			const reports = new ReportGenerator(store);
 			const markdown = reports.generate(task.id, "markdown");
+			const covFinal = store.getAssetCoverage(task.id);
+
+			const finalAssistantSummary = [
+				`Completed task #${task.id} (${task.name}) in ${Math.round(durationMs / 1000)}s.`,
+				`Findings: ${overview.findings.length} | Assets tested: ${covFinal.tested}/${covFinal.total} | Runtime self-config updates: ${narrative.runtimeConfigHistory.length}`,
+				...(narrative.runtimeConfigHistory.length > 0
+					? [
+							`Self-configuration history:`,
+							...narrative.runtimeConfigHistory.map(
+								(c) =>
+									`- Round ${c.round}: max_rounds=${c.snapshot.maxRounds === 0 ? "auto" : c.snapshot.maxRounds}, max_workers=${c.snapshot.maxWorkers}, worker_timeout_sec=${c.snapshot.workerTimeoutSec}, intent_queue_limit=${c.snapshot.intentQueueLimit}${c.patch.reason ? ` (${c.patch.reason})` : ""}`,
+							),
+						]
+					: []),
+			].join("\n");
+			sessionMgr.appendMessage(
+				session.header.id,
+				{
+					role: "assistant",
+					model: modelLabel || undefined,
+					content: [{ type: "text", text: finalAssistantSummary }],
+				},
+				lastMsgId,
+			);
 
 			const summary = {
 				taskId: task.id,
+				sessionId: session.header.id,
+				sessionFile: session.filePath,
 				name: task.name,
 				status: store.getTask(task.id)?.status ?? "unknown",
 				durationMs,
-				model: piConfig.active ? `${piConfig.active.provider}/${piConfig.active.model.id}` : null,
+				model: modelLabel || null,
 				usage,
 				assets: store.listAssets({ taskId: task.id }),
-				assetCoverage: store.getAssetCoverage(task.id),
+				assetCoverage: covFinal,
 				findings: overview.findings,
 				approvals,
 				traceCount: traces.length,
 				toolErrors: traces.filter((t) => t.isError).length,
+				runtimeConfigHistory: narrative.runtimeConfigHistory,
+				agentStatements: narrative.agentStatements,
 			};
 
 			if (typeof flags.out === "string") {
@@ -364,6 +449,8 @@ async function main(): Promise<void> {
 			if (flags.json) {
 				console.log(JSON.stringify(summary, null, 2));
 			} else {
+				console.log(finalAssistantSummary);
+				console.log("");
 				console.log(markdown);
 			}
 		} finally {

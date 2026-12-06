@@ -383,6 +383,7 @@ export class TenguCockpitApp implements Component {
 				title: activeTask ? activeTask.name : "New Engagement",
 				taskId: this.activeTaskId,
 				model: this.activeEndpoint ? `${this.activeEndpoint.provider}/${this.activeEndpoint.model.id}` : "",
+				deferWrite: true,
 			});
 		}
 		this.currentSession = loaded;
@@ -520,7 +521,9 @@ export class TenguCockpitApp implements Component {
 		}
 		const renderW = Math.max(44, Math.floor(this.lastWidth * 0.64));
 		for (const entry of session.messages) {
-			const text = entry.message.content.map((c) => c.text).join("\n");
+			const text = entry.message.content
+				.map((c) => (c.type === "text" ? c.text : `[tool: ${c.name}]`))
+				.join("\n");
 			if (entry.message.role === "user") {
 				this.chatLines.push(`${theme.amberBold("› you")} ${text}`, "");
 			} else if (entry.message.role === "assistant") {
@@ -581,6 +584,7 @@ export class TenguCockpitApp implements Component {
 			title: title || task?.name || "New Engagement",
 			taskId: linkedTaskId,
 			model: this.activeEndpoint ? `${this.activeEndpoint.provider}/${this.activeEndpoint.model.id}` : "",
+			deferWrite: true,
 		});
 		this.currentSession = fresh;
 		this.activeTaskId = linkedTaskId;
@@ -1123,13 +1127,18 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 		const msgs = [...this.currentSession.messages];
 		if (excludeLastUserText && msgs.length > 0) {
 			const last = msgs[msgs.length - 1]!;
-			if (last.message.role === "user" && last.message.content.map((c) => c.text).join("\n") === excludeLastUserText) {
+			const lastText = last.message.content
+				.map((c) => (c.type === "text" ? c.text : `[tool: ${c.name}]`))
+				.join("\n");
+			if (last.message.role === "user" && lastText === excludeLastUserText) {
 				msgs.pop();
 			}
 		}
 		const out: AgentMessage[] = [];
 		for (const entry of msgs) {
-			const text = entry.message.content.map((c) => c.text).join("\n");
+			const text = entry.message.content
+				.map((c) => (c.type === "text" ? c.text : `[tool: ${c.name}]`))
+				.join("\n");
 			const ts = Date.parse(entry.timestamp) || Date.now();
 			if (entry.message.role === "user") {
 				out.push({ role: "user", content: [{ type: "text", text }], timestamp: ts });

@@ -13,6 +13,10 @@ export interface SessionHeaderEntry {
 	model: string;
 }
 
+export type SessionContentPart =
+	| { type: "text"; text: string }
+	| { type: "toolCall"; name: string; arguments?: Record<string, unknown> };
+
 export interface SessionMessageEntry {
 	type: "message";
 	id: string;
@@ -20,7 +24,7 @@ export interface SessionMessageEntry {
 	timestamp: string;
 	message: {
 		role: "user" | "assistant" | "system";
-		content: Array<{ type: "text"; text: string }>;
+		content: SessionContentPart[];
 		thinking?: string;
 		tools?: Array<{ name: string; status: string; durationMs: number | null }>;
 		model?: string;
@@ -54,6 +58,7 @@ export interface LoadedSession {
  */
 export class TenguSessionManager {
 	public readonly sessionsDir: string;
+	private readonly deferredHeaders = new Map<string, SessionHeaderEntry>();
 
 	constructor(tenguHome: string) {
 		this.sessionsDir = join(tenguHome, "sessions");
@@ -65,7 +70,7 @@ export class TenguSessionManager {
 		return join(this.sessionsDir, `${safe}.jsonl`);
 	}
 
-	createSession(input?: { title?: string; taskId?: number | null; model?: string; cwd?: string }): LoadedSession {
+	createSession(input?: { title?: string; taskId?: number | null; model?: string; cwd?: string; deferWrite?: boolean }): LoadedSession {
 		const id = `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}_${randomUUID().slice(0, 8)}`;
 		const header: SessionHeaderEntry = {
 			type: "session",
@@ -78,7 +83,11 @@ export class TenguSessionManager {
 			model: input?.model ?? "",
 		};
 		const filePath = this.fileFor(id);
-		writeFileSync(filePath, `${JSON.stringify(header)}\n`, "utf8");
+		if (input?.deferWrite) {
+			this.deferredHeaders.set(id, header);
+		} else {
+			writeFileSync(filePath, `${JSON.stringify(header)}\n`, "utf8");
+		}
 		return { header, messages: [], filePath };
 	}
 
@@ -87,6 +96,12 @@ export class TenguSessionManager {
 		message: SessionMessageEntry["message"],
 		parentId: string | null = null,
 	): SessionMessageEntry {
+		const filePath = this.fileFor(sessionId);
+		const deferred = this.deferredHeaders.get(sessionId);
+		if (deferred && !existsSync(filePath)) {
+			writeFileSync(filePath, `${JSON.stringify(deferred)}\n`, "utf8");
+			this.deferredHeaders.delete(sessionId);
+		}
 		const entry: SessionMessageEntry = {
 			type: "message",
 			id: randomUUID().slice(0, 12),
@@ -94,11 +109,16 @@ export class TenguSessionManager {
 			timestamp: new Date().toISOString(),
 			message,
 		};
-		appendFileSync(this.fileFor(sessionId), `${JSON.stringify(entry)}\n`, "utf8");
+		appendFileSync(filePath, `${JSON.stringify(entry)}\n`, "utf8");
 		return entry;
 	}
 
 	updateHeader(sessionId: string, patch: Partial<Pick<SessionHeaderEntry, "title" | "taskId" | "model">>): void {
+		const deferred = this.deferredHeaders.get(sessionId);
+		if (deferred && !existsSync(this.fileFor(sessionId))) {
+			this.deferredHeaders.set(sessionId, { ...deferred, ...patch });
+			return;
+		}
 		const loaded = this.loadSession(sessionId);
 		if (!loaded) return;
 		const updated: SessionHeaderEntry = { ...loaded.header, ...patch };

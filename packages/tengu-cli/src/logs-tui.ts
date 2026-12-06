@@ -147,7 +147,10 @@ function colorizeLogLine(raw: string, maxCols: number): string {
 	if (/\bHIGH\b|error|failed|exception/i.test(clipped)) {
 		return `${ANSI.brightYellow}${clipped}${ANSI.reset}`;
 	}
-	if (/\[planner_round\]|\[task_started\]|\[task_finished\]/i.test(clipped)) {
+	if (/\[runtime_configured\]/i.test(clipped)) {
+		return `${ANSI.bold}${ANSI.brightGreen}${clipped}${ANSI.reset}`;
+	}
+	if (/\[planner_round\]|\[planner_statement\]|\[task_started\]|\[task_finished\]/i.test(clipped)) {
 		return `${ANSI.bold}${ANSI.brightCyan}${clipped}${ANSI.reset}`;
 	}
 	if (/\[worker_started\]|\[worker_finished\]/i.test(clipped)) {

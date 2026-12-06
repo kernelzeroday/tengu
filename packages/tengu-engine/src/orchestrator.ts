@@ -68,6 +68,8 @@ export interface TenguEngineEvent {
 		| "task_resumed"
 		| "task_stopped"
 		| "planner_round"
+		| "planner_statement"
+		| "runtime_configured"
 		| "worker_started"
 		| "worker_finished"
 		| "tool_call"
@@ -150,6 +152,13 @@ export class TenguOrchestrator {
 
 	private readonly activeWorkers = new Map<number, Agent>();
 	private readonly taskControls = new Map<number, TaskRunControl>();
+	private readonly runNarratives = new Map<
+		number,
+		{
+			runtimeConfigHistory: Array<{ timestamp: string; round: number; patch: RuntimeConfigPatch; snapshot: RuntimeConfigSnapshot }>;
+			agentStatements: Array<{ timestamp: string; round: number; role: string; text: string }>;
+		}
+	>();
 
 	public getStatusFilePath(taskId: number): string {
 		return join(dirname(this.workspaceDir), `run-${taskId}.status.json`);
@@ -172,6 +181,13 @@ export class TenguOrchestrator {
 			updatedAt: new Date().toISOString(),
 			agents: [...ctrl.agents.values()],
 		};
+	}
+
+	public getRunNarrative(taskId: number): {
+		runtimeConfigHistory: Array<{ timestamp: string; round: number; patch: RuntimeConfigPatch; snapshot: RuntimeConfigSnapshot }>;
+		agentStatements: Array<{ timestamp: string; round: number; role: string; text: string }>;
+	} {
+		return this.runNarratives.get(taskId) ?? { runtimeConfigHistory: [], agentStatements: [] };
 	}
 
 	public configureRunningTask(taskId: number, patch: RuntimeConfigPatch): RuntimeConfigSnapshot | null {
@@ -204,12 +220,20 @@ export class TenguOrchestrator {
 			intentQueueLimit: ctrl.intentQueueLimit,
 			adaptive: ctrl.maxRounds === 0,
 		};
+		const narrative = this.runNarratives.get(taskId) ?? { runtimeConfigHistory: [], agentStatements: [] };
+		narrative.runtimeConfigHistory.push({
+			timestamp: new Date().toISOString(),
+			round: ctrl.round,
+			patch,
+			snapshot: snap,
+		});
+		this.runNarratives.set(taskId, narrative);
 		this.flushLiveStatus(taskId);
 		this.emit(
-			"info",
+			"runtime_configured",
 			taskId,
-			`[runtime_configured] max_rounds=${snap.maxRounds === 0 ? "auto" : snap.maxRounds} max_workers=${snap.maxWorkers} max_turns=${snap.maxTurns} worker_timeout_sec=${snap.workerTimeoutSec} intent_queue_limit=${snap.intentQueueLimit}${patch.reason ? ` (${patch.reason})` : ""}`,
-			{ data: snap },
+			`Self-configured runtime: max_rounds=${snap.maxRounds === 0 ? "auto" : snap.maxRounds}, max_workers=${snap.maxWorkers}, max_turns=${snap.maxTurns}, worker_timeout_sec=${snap.workerTimeoutSec}, intent_queue_limit=${snap.intentQueueLimit}${patch.reason ? ` — ${patch.reason}` : ""}`,
+			{ data: { patch, snapshot: snap } },
 		);
 		return snap;
 	}
@@ -783,6 +807,7 @@ export class TenguOrchestrator {
 			agents: new Map(),
 		};
 		this.taskControls.set(taskId, ctrl);
+		this.runNarratives.set(taskId, { runtimeConfigHistory: [], agentStatements: [] });
 		this.flushLiveStatus(taskId, "running");
 		this.store.updateTaskStatus(taskId, "running");
 		this.emit("task_started", taskId, `Started autonomous task #${taskId}: ${task.name}`);
@@ -979,6 +1004,28 @@ export class TenguOrchestrator {
 					);
 					if (planner.state.errorMessage && !ctrl.stopped) {
 						throw new Error(`LLM error (${endpoint.model.provider}/${endpoint.model.id}): ${planner.state.errorMessage}`);
+					}
+					const lastAssistant = [...planner.state.messages].reverse().find((m) => (m as { role?: string }).role === "assistant") as
+						| { content?: Array<{ type?: string; text?: string }> }
+						| undefined;
+					const statementText = (lastAssistant?.content ?? [])
+						.filter((c) => c.type === "text" && typeof c.text === "string")
+						.map((c) => c.text!.trim())
+						.filter(Boolean)
+						.join("\n")
+						.trim();
+					if (statementText) {
+						const narrative = this.runNarratives.get(taskId) ?? { runtimeConfigHistory: [], agentStatements: [] };
+						narrative.agentStatements.push({
+							timestamp: new Date().toISOString(),
+							round,
+							role: `planner-r${round}`,
+							text: statementText,
+						});
+						this.runNarratives.set(taskId, narrative);
+						this.emit("planner_statement", taskId, `Round ${round}: ${statementText}`, {
+							data: { round, role: `planner-r${round}`, text: statementText },
+						});
 					}
 				} finally {
 					ctrl.activePlanner = null;
