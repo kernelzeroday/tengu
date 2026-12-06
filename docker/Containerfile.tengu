@@ -1,0 +1,41 @@
+# Tengu Reproducible Worker & Runner Image (multi-arch amd64/arm64)
+# Pre-bakes Node 22 + core security CLI tools + ProjectDiscovery suite + headless Chromium
+# so every benchmark & AutoResearch trial boots in <1s with identical tooling.
+FROM docker.io/library/node:22-bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    GOPATH=/opt/go \
+    PATH="/opt/go/bin:/root/.pdtm/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    chromium \
+    curl \
+    dnsutils \
+    git \
+    golang-go \
+    hydra \
+    jq \
+    netcat-openbsd \
+    nikto \
+    nmap \
+    python3 \
+    python3-pip \
+    python3-requests \
+    sqlmap \
+    unzip \
+    wget \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Go-based security & ProjectDiscovery tools (arm64/amd64 native)
+RUN go install github.com/ffuf/ffuf/v2@latest \
+    && go install github.com/OJ/gobuster/v3@latest \
+    && go install github.com/projectdiscovery/pdtm/cmd/pdtm@latest \
+    && pdtm -i nuclei,httpx,katana,subfinder,naabu,dnsx,tlsx,asnmap,cdncheck,urlfinder \
+    && rm -rf /root/go/pkg /tmp/*
+
+WORKDIR /workspace
+
+ENTRYPOINT ["node", "/workspace/packages/tengu-cli/dist/cli.js"]
+CMD ["--help"]

@@ -1,0 +1,98 @@
+# Tengu Composite Benchmark Stack (Podman Compose / Docker Compose v2)
+#
+# Usage:
+#   # Start all target environments on isolated bench-net:
+#   podman compose -f docker/compose.bench.yml up -d
+#
+#   # Run Tengu inside the pre-baked tengu-worker container against all targets:
+#   podman compose -f docker/compose.bench.yml --profile runner run --rm tengu \
+#     -p "Audit all lab targets..." \
+#     --target http://juiceshop:3000,http://dvwa,http://vampi:5000,http://dvga:5013,http://webgoat:8080/WebGoat \
+#     --scope http://juiceshop:3000,juiceshop,http://dvwa,dvwa,http://vampi:5000,vampi,http://dvga:5013,dvga,http://webgoat:8080,webgoat \
+#     --auto-approve --json
+#
+#   # Tear down cleanly:
+#   podman compose -f docker/compose.bench.yml down -v
+
+networks:
+  bench-net:
+    driver: bridge
+
+services:
+  juiceshop:
+    image: docker.io/bkimminich/juice-shop:latest
+    networks: [bench-net]
+    ports:
+      - "127.0.0.1:${JUICESHOP_PORT:-34101}:3000"
+    restart: "no"
+
+  dvwa-db:
+    image: docker.io/library/mariadb:10.11
+    networks: [bench-net]
+    environment:
+      MARIADB_ROOT_PASSWORD: dvwa
+      MARIADB_DATABASE: dvwa
+      MARIADB_USER: dvwa
+      MARIADB_PASSWORD: dvwa
+    restart: "no"
+
+  dvwa:
+    image: docker.io/cytopia/dvwa:latest
+    depends_on:
+      - dvwa-db
+    networks: [bench-net]
+    environment:
+      MYSQL_HOSTNAME: dvwa-db
+      MYSQL_DATABASE: dvwa
+      MYSQL_USERNAME: dvwa
+      MYSQL_PASSWORD: dvwa
+      MYSQL_ROOT_PASSWORD: dvwa
+      DEFAULT_SECURITY_LEVEL: ${DVWA_LEVEL:-low}
+    ports:
+      - "127.0.0.1:${DVWA_PORT:-34102}:80"
+    restart: "no"
+
+  vampi:
+    image: docker.io/erev0s/vampi:latest
+    networks: [bench-net]
+    ports:
+      - "127.0.0.1:${VAMPI_PORT:-34103}:5000"
+    restart: "no"
+
+  dvga:
+    image: docker.io/dolevf/dvga:latest
+    networks: [bench-net]
+    ports:
+      - "127.0.0.1:${DVGA_PORT:-34104}:5013"
+    restart: "no"
+
+  webgoat:
+    image: docker.io/webgoat/webgoat:latest
+    networks: [bench-net]
+    ports:
+      - "127.0.0.1:${WEBGOAT_PORT:-34105}:8080"
+    restart: "no"
+
+  tengu:
+    profiles: ["runner"]
+    build:
+      context: ..
+      dockerfile: docker/Containerfile.tengu
+    image: localhost/tengu-worker:latest
+    networks: [bench-net]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "kelsey-ai.local:${LLM_HOST_IP:-host-gateway}"
+    environment:
+      TENGU_HOME: /tmp/tengu-home
+      HOME: /root
+    volumes:
+      - ..:/workspace:z
+      - ${HOME}/.pi:/root/.pi:ro,z
+      - ${BENCH_OUT_DIR:-/tmp/tengu-bench-out}:/out:z
+    depends_on:
+      - juiceshop
+      - dvwa
+      - vampi
+      - dvga
+      - webgoat
