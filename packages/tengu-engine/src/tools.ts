@@ -22,7 +22,9 @@ import {
 	runHttpx,
 	runKatana,
 	runNaabu,
+	runShodanCli,
 	runSubfinder,
+	type ShodanAction,
 	runTlsx,
 	runUrlfinder,
 	ScriptWorkspace,
@@ -1937,6 +1939,70 @@ export class TenguToolSet {
 		return null;
 	}
 
+	private shodanLookup(): AgentTool<any> {
+		return makeTool(
+			"shodan_lookup",
+			"Shodan Lookup",
+			"Query the Shodan CLI passively for bug-bounty/external recon (host IP banners/ports/vulns, domain DNS/subdomains, search queries, count, stats, info). Automatically persists in-scope discovered IPs and hostnames into the Asset Graph.",
+			"parallel",
+			{
+				action: {
+					type: "string",
+					enum: ["host", "domain", "search", "count", "stats", "info"],
+					description: "Shodan subcommand to run",
+				},
+				target: {
+					type: "string",
+					description: "IP (for host), domain (for domain), or Shodan query (for search/count/stats, e.g. 'hostname:example.com')",
+				},
+				fields: { type: "string", description: "Comma-separated fields for search (default ip_str,port,hostnames,org)" },
+				limit: { type: "number", description: "Max search results (1-100, default 25)" },
+				history: { type: "boolean", description: "Include historical records for host/domain" },
+				record_type: { type: "string", description: "DNS record type filter for domain (e.g. A, CNAME, MX, TXT)" },
+				timeout_sec: { type: "number", description: "Timeout in seconds (default 30)" },
+				persist_assets: { type: "boolean", description: "Auto-insert in-scope discovered IPs/hostnames into Asset Graph (default true)" },
+			},
+			["action"],
+			async (p) => {
+				const action = String(p.action) as ShodanAction;
+				const target = p.target != null ? String(p.target).trim() : undefined;
+				if ((action === "host" || action === "domain") && target) {
+					const scopeErr = this.assertTargetsInScope([target]);
+					if (scopeErr) return fail(scopeErr);
+				}
+				const res = await runShodanCli({
+					action,
+					target,
+					fields: typeof p.fields === "string" ? p.fields : undefined,
+					limit: p.limit != null ? Number(p.limit) : undefined,
+					history: Boolean(p.history),
+					recordType: typeof p.record_type === "string" ? p.record_type : undefined,
+					timeoutSec: p.timeout_sec != null ? Number(p.timeout_sec) : 30,
+				});
+				let persisted = 0;
+				if (res.ok && p.persist_assets !== false && (res.discoveredIps.length > 0 || res.discoveredHostnames.length > 0)) {
+					const taskRec = this.ctx.store.getTask(this.ctx.taskId);
+					const scopeRules = [
+						...this.ctx.store.listTaskScope(this.ctx.taskId),
+						...(taskRec?.companyId ? this.ctx.store.listCompanyScope(taskRec.companyId) : []),
+					];
+					const isAllowed = (val: string) => (scopeRules.length === 0 ? true : checkTargetScope(val, scopeRules).inScope);
+					const toUpsert: Array<{ taskId: number; kind: AssetKind; value: string; label: string; source: string }> = [];
+					for (const ip of res.discoveredIps) {
+						if (isAllowed(ip)) toUpsert.push({ taskId: this.ctx.taskId, kind: "ip", value: ip, label: ip, source: "shodan" });
+					}
+					for (const h of res.discoveredHostnames) {
+						if (isAllowed(h)) toUpsert.push({ taskId: this.ctx.taskId, kind: "subdomain", value: h, label: h, source: "shodan" });
+					}
+					if (toUpsert.length > 0) {
+						persisted = this.ctx.store.upsertAssets(toUpsert).length;
+					}
+				}
+				return res.ok ? ok({ ...res, persistedAssets: persisted }) : fail(res.stderr || `shodan ${action} failed (exit ${res.exitCode})`);
+			},
+		);
+	}
+
 	private subfinderEnum(): AgentTool<any> {
 		return makeTool(
 			"subfinder_enum",
@@ -2300,6 +2366,7 @@ export class TenguToolSet {
 			this.getPoc(),
 			this.scanWithNuclei(),
 			this.subfinderEnum(),
+			this.shodanLookup(),
 			this.httpxProbe(),
 			this.naabuScan(),
 			this.katanaCrawl(),

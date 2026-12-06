@@ -22,6 +22,7 @@ const KNOWN_HOST_TOOLS: Array<Omit<HostToolInfo, "path">> = [
 	{ name: "shuffledns", category: "recon", note: "Active subdomain brute-forcing & resolution" },
 	{ name: "alterx", category: "recon", note: "Subdomain permutation generator" },
 	{ name: "uncover", category: "recon", note: "Exposed host discovery across search engines" },
+	{ name: "shodan", category: "recon", note: "Shodan passive internet intelligence (host, domain, search, stats, count)" },
 	{ name: "cloudlist", category: "recon", note: "Multi-cloud asset discovery" },
 	{ name: "dig", category: "network", note: "DNS lookup utility" },
 	{ name: "dnsx", category: "network", note: "Fast multi-purpose DNS toolkit (ProjectDiscovery)" },
@@ -87,6 +88,10 @@ export function discoverHostTools(envPath = process.env.PATH ?? ""): HostToolInf
 	const pdtmBin = join(homedir(), ".pdtm", "go", "bin");
 	if (!dirs.includes(pdtmBin)) {
 		dirs.push(pdtmBin);
+	}
+	const cargoBin = join(homedir(), ".cargo", "bin");
+	if (!dirs.includes(cargoBin)) {
+		dirs.push(cargoBin);
 	}
 	const found: HostToolInfo[] = [];
 	for (const spec of KNOWN_HOST_TOOLS) {

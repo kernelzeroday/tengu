@@ -10,5 +10,6 @@ export * from "./notify.ts";
 export * from "./pdtm-ops.ts";
 export * from "./report.ts";
 export * from "./scopesentry.ts";
+export * from "./shodan-ops.ts";
 export * from "./traffic-proxy.ts";
 export * from "./vuln-intel.ts";
