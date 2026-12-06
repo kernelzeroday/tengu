@@ -123,7 +123,7 @@ export const BUILTIN_INTERCEPT_RULES: BuiltinRuleSeed[] = [
 		enabled: true,
 		seedBatch: "v2",
 		timeoutEnabled: true,
-		timeoutSeconds: 20,
+		timeoutSeconds: 60,
 		timeoutAction: "deny",
 	},
 	{

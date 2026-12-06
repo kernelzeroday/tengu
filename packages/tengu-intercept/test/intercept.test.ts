@@ -156,3 +156,48 @@ test("InterceptEngine: judge allow does not bypass ask, timeoutAction=ask escala
 		store.close();
 	}
 });
+
+test("Static passthrough skips LLM judge for non-mutating planning/logging tools", async () => {
+	const store = new SqliteTenguStore(":memory:");
+	try {
+		const task = store.createTask({ name: "Passthrough Test" });
+		let judgeCalls = 0;
+		const engine = new InterceptEngine({
+			store,
+			judge: async () => {
+				judgeCalls++;
+				return { allow: true, reason: "Judge says ok" };
+			},
+		});
+		engine.seedBuiltinRules();
+
+		// record_fact mentioning /etc/passwd is allowed without the LLM judge
+		const res = await engine.evaluate({
+			taskId: task.id,
+			toolName: "record_fact",
+			toolArgs: { detail: "LFI probe: /etc/passwd on target", summary: "x" },
+		});
+		assert.equal(res.allowed, true);
+		assert.equal(res.ruleName, "judge_system_file_modification");
+		assert.equal(judgeCalls, 0);
+
+		// add_intent mentioning /etc/passwd is also allowed without the LLM judge
+		const intent = await engine.evaluate({
+			taskId: task.id,
+			toolName: "add_intent",
+			toolArgs: { summary: "LFI probe on /etc/passwd", dimension: "rce" },
+		});
+		assert.equal(intent.allowed, true);
+		assert.equal(judgeCalls, 0);
+
+		// A high-severity static signal must still block even on a planning tool
+		const sig = await engine.evaluate({
+			taskId: task.id,
+			toolName: "record_fact",
+			toolArgs: { detail: "sed -i /etc/passwd", summary: "x" },
+		});
+		assert.equal(sig.allowed, false);
+	} finally {
+		store.close();
+	}
+});

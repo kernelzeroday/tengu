@@ -2,6 +2,50 @@ import { checkTargetScope, type ApprovalRequest, type InterceptRule, type TenguS
 import { BUILTIN_INTERCEPT_RULES } from "./builtin-rules.ts";
 import { analyzeToolInputStatic, type StaticRiskSignal } from "./static-analyzer.ts";
 
+/**
+ * Tools that are inherently non-mutating planning/logging operations.
+ * A sensitive-path mention inside their arguments (e.g. a target probe URL
+ * containing "/etc/passwd", or a record_fact capturing probe evidence) is not
+ * itself a local system file modification, so these tools skip the LLM judge
+ * round-trip when no high/critical static signal is present.
+ */
+const PASS_THROUGH_NON_MUTATING_TOOLS = new Set([
+	"graph_overview",
+	"list_findings",
+	"list_facts",
+	"node_detail",
+	"expand_digest",
+	"add_intent",
+	"retire_intent",
+	"list_goals",
+	"set_goals",
+	"prove_goal",
+	"goal_met",
+	"set_constraints",
+	"add_hint",
+	"record_fact",
+	"report_finding",
+	"list_assets",
+	"list_untested_assets",
+	"insert_assets",
+	"list_companies",
+	"add_task_scope",
+	"list_intercept_rules",
+	"list_artifacts",
+	"evidence_check",
+	"search_vulns",
+	"search_recent_critical",
+	"search_all_worker_traces",
+	"get_worker_output",
+	"get_worker_trace",
+	"list_worker_traces",
+	"configure_task",
+]);
+
+function isNonMutatingPlanningTool(toolName: string): boolean {
+	return PASS_THROUGH_NON_MUTATING_TOOLS.has(toolName);
+}
+
 export interface InterceptContext {
 	taskId: number;
 	intentId?: number | null;
@@ -84,13 +128,36 @@ export class InterceptEngine {
 		this.nonInteractiveAskDefault = options.nonInteractiveAskDefault ?? "deny";
 	}
 
-	/** Idempotently seeds all built-in three-layer intercept rules. */
+	/**
+	 * Idempotently seeds and refreshes all built-in three-layer intercept rules.
+	 * Mutable engine defaults (pattern, timeouts, priority, ...) are refreshed
+	 * from the seed on every launch; operator-set `enabled` toggles are preserved.
+	 */
 	seedBuiltinRules(): InterceptRule[] {
-		const existing = new Set(this.store.listInterceptRules().map((r) => r.name));
+		const existing = new Map(this.store.listInterceptRules().map((r) => [r.name, r]));
 		const seeded: InterceptRule[] = [];
 		for (const rule of BUILTIN_INTERCEPT_RULES) {
-			if (!existing.has(rule.name)) {
-				seeded.push(this.store.upsertInterceptRule(rule));
+			const cur = existing.get(rule.name);
+			const merged = { ...rule, enabled: cur ? cur.enabled : rule.enabled };
+			const same =
+				cur != null &&
+				cur.scope === merged.scope &&
+				cur.taskId === merged.taskId &&
+				cur.assetPattern === merged.assetPattern &&
+				cur.target === merged.target &&
+				cur.matchType === merged.matchType &&
+				cur.pattern === merged.pattern &&
+				cur.action === merged.action &&
+				cur.ruleClass === merged.ruleClass &&
+				cur.rationale === merged.rationale &&
+				cur.message === merged.message &&
+				cur.priority === merged.priority &&
+				cur.seedBatch === merged.seedBatch &&
+				cur.timeoutEnabled === merged.timeoutEnabled &&
+				cur.timeoutSeconds === merged.timeoutSeconds &&
+				cur.timeoutAction === merged.timeoutAction;
+			if (!same) {
+				seeded.push(this.store.upsertInterceptRule(merged));
 			}
 		}
 		return seeded;
@@ -214,6 +281,41 @@ export class InterceptEngine {
 			}
 
 			if (rule.action === "judge") {
+				// Static passthrough: non-mutating planning/logging tools do not
+				// get a local-file mutation judgment implied by a path mention.
+				const passthrough =
+					isNonMutatingPlanningTool(ctx.toolName) &&
+					!staticSignals.some((sig) => sig.severity === "critical" || sig.severity === "high");
+				if (passthrough) {
+					const passApproval = this.store.createApprovalRequest({
+						taskId: ctx.taskId,
+						intentId: ctx.intentId ?? null,
+						ruleId: rule.id,
+						ruleName: rule.name,
+						toolName: ctx.toolName,
+						toolInput: serializedArgs,
+						action: "judge",
+						status: "pending",
+						reason: "Static passthrough: non-mutating planning/logging tool",
+						judgeOutput: "",
+						decidedBy: "",
+					});
+					this.store.resolveApprovalRequest(
+						passApproval.id,
+						"approved",
+						"static_passthrough",
+						`${ctx.toolName} is a non-mutating planning/logging tool; no high-severity static signal — skipped LLM judge`,
+					);
+					lastApprovedDecision = {
+						allowed: true,
+						action: "allow",
+						reason: `Static passthrough: ${ctx.toolName} is a non-mutating planning/logging tool`,
+						ruleName: rule.name,
+						approvalId: passApproval.id,
+						staticSignals,
+					};
+					continue;
+				}
 				const approval = this.store.createApprovalRequest({
 					taskId: ctx.taskId,
 					intentId: ctx.intentId ?? null,
