@@ -368,7 +368,7 @@ export class TenguCockpitApp implements Component {
 		this.sessions = new TenguSessionManager(this.tenguHome);
 		this.loadPromptHistory();
 		this.getRows = options.getRows ?? (() => process.stdout.rows || 32);
-		this.activeTaskId = options.initialTaskId ?? this.store.listTasks()[0]?.id ?? null;
+		this.activeTaskId = options.initialTaskId ?? null;
 
 		// Load requested session, resume latest, or create a new persistent JSONL session
 		let loaded: LoadedSession | null = null;
