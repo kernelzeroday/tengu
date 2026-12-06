@@ -8,7 +8,11 @@ Tengu uses a unified, containerized Podman benchmark harness (`e2e/bench/runner.
 # List all available benchmarks
 node e2e/bench/runner.ts --list
 
-# Run any Phase 1 Podman benchmark
+# Run the COMPOSITE multi-target bench (all Phase 1 targets live simultaneously in 1 Tengu session!)
+node e2e/bench/runner.ts --bench composite --profile standard --out /tmp/bench-composite
+node e2e/bench/runner.ts --bench composite --targets juiceshop,dvwa,vampi --profile standard --out /tmp/bench-composite
+
+# Or run any single Phase 1 Podman benchmark
 node e2e/bench/runner.ts --bench juiceshop --profile standard --out /tmp/bench-juiceshop
 node e2e/bench/runner.ts --bench dvwa      --profile quick    --out /tmp/bench-dvwa
 node e2e/bench/runner.ts --bench vampi     --profile quick    --out /tmp/bench-vampi

@@ -235,8 +235,15 @@ async function main(): Promise<void> {
 				}
 			}
 			if (targetRaw) {
-				const assetKind: AssetKind = /^https?:\/\//i.test(targetRaw) ? "site" : /^\d+\.\d+\.\d+\.\d+$/.test(targetRaw) ? "ip" : "domain";
-				store.upsertAssets([{ taskId: task.id, kind: assetKind, value: targetRaw, label: targetRaw, source: "headless_cli" }]);
+				const targets = targetRaw.split(",").map((x) => x.trim()).filter(Boolean);
+				if (targets.length > 0) {
+					store.upsertAssets(
+						targets.map((t) => {
+							const assetKind: AssetKind = /^https?:\/\//i.test(t) ? "site" : /^\d+\.\d+\.\d+\.\d+$/.test(t) ? "ip" : "domain";
+							return { taskId: task.id, kind: assetKind, value: t, label: t, source: "headless_cli" };
+						}),
+					);
+				}
 			}
 			store.addExplorationNode({
 				taskId: task.id,

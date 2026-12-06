@@ -623,13 +623,12 @@ export class TenguOrchestrator {
 	 */
 	private async bootstrapInitialRecon(taskId: number): Promise<void> {
 		const assets = this.store.listAssets({ taskId });
-		if (assets.length === 0 || assets.length > 3) return;
-		const rootAsset = assets.find((a) => /^https?:\/\//i.test(a.value));
-		if (!rootAsset) return;
+		if (assets.length === 0 || assets.length > 8) return;
+		const rootAssets = assets.filter((a) => /^https?:\/\//i.test(a.value)).slice(0, 6);
+		if (rootAssets.length === 0) return;
 
 		const scopeRules = this.store.listTaskScope(taskId);
 		const inScope = (url: string) => scopeRules.length === 0 || checkTargetScope(url, scopeRules).inScope;
-		if (!inScope(rootAsset.value)) return;
 
 		const fetchQuick = async (url: string, timeoutMs = 4000): Promise<string> => {
 			try {
@@ -648,55 +647,59 @@ export class TenguOrchestrator {
 		};
 
 		try {
-			const baseUrl = new URL(rootAsset.value);
 			const discovered = new Set<string>();
-			const html = await fetchQuick(baseUrl.href, 5000);
-			if (!html) return;
+			await Promise.all(
+				rootAssets.map(async (rootAsset) => {
+					if (!inScope(rootAsset.value)) return;
+					const baseUrl = new URL(rootAsset.value);
+					const html = await fetchQuick(baseUrl.href, 5000);
+					if (!html) return;
 
-			for (const ep of auditJavaScriptSource(html).endpoints) {
-				const full = ep.startsWith("/") ? `${baseUrl.origin}${ep}` : ep;
-				if (inScope(full)) discovered.add(full);
-			}
-
-			// Extract & audit top 3 prioritized same-origin <script src> bundles
-			const scriptUrls = new Set<string>();
-			for (const m of html.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi)) {
-				try {
-					const resolved = new URL(m[1], baseUrl);
-					if (resolved.origin === baseUrl.origin && inScope(resolved.href)) {
-						scriptUrls.add(resolved.href);
-					}
-				} catch {
-					// ignore
-				}
-			}
-			const scoreScript = (u: string) => {
-				const l = u.toLowerCase();
-				if (/\b(main|app|bundle|index)[^/]*\.m?js/.test(l)) return 0;
-				if (/chunk|routes|api/.test(l)) return 1;
-				if (/polyfill|runtime|vendor/.test(l)) return 3;
-				return 2;
-			};
-			const scripts = [...scriptUrls].sort((a, b) => scoreScript(a) - scoreScript(b)).slice(0, 3);
-			await Promise.all([
-				...scripts.map(async (sUrl) => {
-					const js = await fetchQuick(sUrl, 5000);
-					if (!js) return;
-					for (const ep of auditJavaScriptSource(js).endpoints) {
+					for (const ep of auditJavaScriptSource(html).endpoints) {
 						const full = ep.startsWith("/") ? `${baseUrl.origin}${ep}` : ep;
 						if (inScope(full)) discovered.add(full);
 					}
-				}),
-				(async () => {
-					const robots = await fetchQuick(`${baseUrl.origin}/robots.txt`, 3000);
-					for (const m of robots.matchAll(/(?:Disallow|Allow):\s*(\/[^\s#]+)/gi)) {
-						const full = `${baseUrl.origin}${m[1]}`;
-						if (inScope(full)) discovered.add(full);
-					}
-				})(),
-			]);
 
-			const toInsert = [...discovered].slice(0, 100);
+					const scriptUrls = new Set<string>();
+					for (const m of html.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi)) {
+						try {
+							const resolved = new URL(m[1], baseUrl);
+							if (resolved.origin === baseUrl.origin && inScope(resolved.href)) {
+								scriptUrls.add(resolved.href);
+							}
+						} catch {
+							// ignore
+						}
+					}
+					const scoreScript = (u: string) => {
+						const l = u.toLowerCase();
+						if (/\b(main|app|bundle|index)[^/]*\.m?js/.test(l)) return 0;
+						if (/chunk|routes|api/.test(l)) return 1;
+						if (/polyfill|runtime|vendor/.test(l)) return 3;
+						return 2;
+					};
+					const scripts = [...scriptUrls].sort((a, b) => scoreScript(a) - scoreScript(b)).slice(0, 3);
+					await Promise.all([
+						...scripts.map(async (sUrl) => {
+							const js = await fetchQuick(sUrl, 5000);
+							if (!js) return;
+							for (const ep of auditJavaScriptSource(js).endpoints) {
+								const full = ep.startsWith("/") ? `${baseUrl.origin}${ep}` : ep;
+								if (inScope(full)) discovered.add(full);
+							}
+						}),
+						(async () => {
+							const robots = await fetchQuick(`${baseUrl.origin}/robots.txt`, 3000);
+							for (const m of robots.matchAll(/(?:Disallow|Allow):\s*(\/[^\s#]+)/gi)) {
+								const full = `${baseUrl.origin}${m[1]}`;
+								if (inScope(full)) discovered.add(full);
+							}
+						})(),
+					]);
+				}),
+			);
+
+			const toInsert = [...discovered].slice(0, 150);
 			if (toInsert.length > 0) {
 				const inserted = this.store.upsertAssets(
 					toInsert.map((ep) => ({
@@ -707,7 +710,7 @@ export class TenguOrchestrator {
 						source: "bootstrap_recon",
 					})),
 				);
-				this.emit("info", taskId, `Pre-Round-1 bootstrap discovered ${inserted.length} endpoints from homepage/JS/robots.txt`);
+				this.emit("info", taskId, `Pre-Round-1 bootstrap discovered ${inserted.length} endpoints across ${rootAssets.length} target(s)`);
 			}
 		} catch {
 			// best effort; never block task startup

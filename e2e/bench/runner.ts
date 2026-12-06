@@ -17,7 +17,7 @@ import { dvwaAdapter } from "./adapters/dvwa.ts";
 import { juiceshopAdapter } from "./adapters/juiceshop.ts";
 import { vampiAdapter } from "./adapters/vampi.ts";
 import { webgoatAdapter } from "./adapters/webgoat.ts";
-import type { BenchAdapter, BenchOracleResult } from "./types.ts";
+import type { BenchAdapter, BenchInstance, BenchOracleItem, BenchOracleResult } from "./types.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "../..");
@@ -35,6 +35,7 @@ function parseArgs(argv: string[]) {
 	const out: {
 		list: boolean;
 		bench: string;
+		targets?: string[];
 		profile: "quick" | "standard" | "deep";
 		rounds?: number;
 		maxWorkers?: number;
@@ -55,7 +56,9 @@ function parseArgs(argv: string[]) {
 		const a = argv[i]!;
 		if (a === "--list" || a === "-l") out.list = true;
 		else if (a === "--bench" && argv[i + 1]) out.bench = argv[++i]!.toLowerCase();
-		else if (a === "--profile" && argv[i + 1]) {
+		else if (a === "--targets" && argv[i + 1]) {
+			out.targets = argv[++i]!.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+		} else if (a === "--profile" && argv[i + 1]) {
 			const p = argv[++i]!;
 			if (p === "quick" || p === "standard" || p === "deep") out.profile = p;
 		} else if (a === "--rounds" && argv[i + 1]) out.rounds = Number(argv[++i]);
@@ -135,30 +138,38 @@ async function main() {
 	const cfg = parseArgs(process.argv.slice(2));
 	if (cfg.list) {
 		console.log("Available Tengu Benchmarks:");
+		console.log(`  - ${"composite".padEnd(12)} All targets live simultaneously in a single Tengu session (--targets a,b,c)`);
 		for (const [k, a] of Object.entries(BENCH_ADAPTERS)) {
 			console.log(`  - ${k.padEnd(12)} ${a.description} (${a.image})`);
 		}
 		return;
 	}
-	const adapter = BENCH_ADAPTERS[cfg.bench];
-	if (!adapter) {
-		throw new Error(`Unknown benchmark "${cfg.bench}". Available: ${Object.keys(BENCH_ADAPTERS).join(", ")}`);
+	const isComposite = cfg.bench === "composite";
+	const selectedNames = isComposite
+		? (cfg.targets && cfg.targets.length > 0 ? cfg.targets : Object.keys(BENCH_ADAPTERS))
+		: [cfg.bench];
+	for (const name of selectedNames) {
+		if (!BENCH_ADAPTERS[name]) {
+			throw new Error(`Unknown benchmark "${name}". Available: composite, ${Object.keys(BENCH_ADAPTERS).join(", ")}`);
+		}
 	}
 
 	mkdirSync(cfg.outDir, { recursive: true, mode: 0o755 });
 	const isolatedHome = mkdtempSync(join(tmpdir(), `tengu-bench-${cfg.bench}-home-`));
 	chmodSync(isolatedHome, 0o755);
-	const port = 34000 + (process.pid % 4000);
-	let teardown: (() => void) | null = null;
+	const basePort = 34000 + (process.pid % 3500);
+	const liveTargets: Array<{ name: string; adapter: BenchAdapter; instance: BenchInstance }> = [];
 	let cleaned = false;
 
 	const cleanup = () => {
 		if (cleaned) return;
 		cleaned = true;
-		try {
-			teardown?.();
-		} catch {
-			// best effort
+		for (const t of liveTargets) {
+			try {
+				t.instance.teardown();
+			} catch {
+				// best effort
+			}
 		}
 		try {
 			const logSrc = join(isolatedHome, "tengu.log");
@@ -179,21 +190,51 @@ async function main() {
 	});
 
 	try {
-		console.error(`[bench:${cfg.bench}] Spinning up ${adapter.image} on 127.0.0.1:${port}...`);
-		const instance = await adapter.spinUp(port, { securityLevel: cfg.securityLevel });
-		teardown = instance.teardown;
-		console.error(`[bench:${cfg.bench}] Target live at ${instance.targetUrl}`);
+		const spinResults = await Promise.allSettled(
+			selectedNames.map(async (name, idx) => {
+				const adapter = BENCH_ADAPTERS[name]!;
+				const port = basePort + idx;
+				console.error(`[bench:${name}] Spinning up ${adapter.image} on 127.0.0.1:${port}...`);
+				const instance = await adapter.spinUp(port, { securityLevel: cfg.securityLevel });
+				console.error(`[bench:${name}] Target live at ${instance.targetUrl}`);
+				return { name, adapter, instance };
+			}),
+		);
+		for (let i = 0; i < spinResults.length; i++) {
+			const r = spinResults[i]!;
+			if (r.status === "fulfilled") {
+				liveTargets.push(r.value);
+			} else {
+				const failedName = selectedNames[i]!;
+				console.error(`[bench:${failedName}] WARNING: failed to boot (${r.reason instanceof Error ? r.reason.message : String(r.reason)}) — skipping in composite.`);
+			}
+		}
+		if (liveTargets.length === 0) {
+			throw new Error("No benchmark targets booted successfully.");
+		}
+
+		const targetUrls = liveTargets.map((t) => t.instance.targetUrl).join(",");
+		const combinedScope = liveTargets
+			.flatMap((t) => [t.instance.targetUrl, t.instance.targetHost])
+			.join(",");
+		const combinedPrompt = isComposite
+			? [
+					`Perform an authorized multi-target web & API security assessment across ALL ${liveTargets.length} isolated local lab targets in this single engagement:`,
+					...liveTargets.map((t, i) => `${i + 1}. [${t.name}] ${t.instance.targetUrl} — ${t.instance.prompt}`),
+					`Allocate workers across all targets, discover endpoints into the Asset Graph, verify HIGH/CRITICAL vulnerabilities across every target with concrete HTTP evidence, and record each verified finding via report_finding.`,
+				].join("\n")
+			: liveTargets[0]!.instance.prompt;
 
 		const args = [
 			CLI_BIN,
 			"-p",
-			instance.prompt,
+			combinedPrompt,
 			"--name",
-			`Bench:${cfg.bench} (${cfg.profile})`,
+			isComposite ? `Bench:composite (${liveTargets.map((t) => t.name).join("+")})` : `Bench:${cfg.bench} (${cfg.profile})`,
 			"--target",
-			instance.targetUrl,
+			targetUrls,
 			"--scope",
-			`${instance.targetUrl},${instance.targetHost}`,
+			combinedScope,
 			"--rounds",
 			String(cfg.rounds),
 			"--max-workers",
@@ -219,7 +260,7 @@ async function main() {
 		let timedOut = false;
 		const watchdog = setTimeout(() => {
 			timedOut = true;
-			console.error(`[bench:${cfg.bench}] Watchdog (${cfg.timeoutMin}m) reached — stopping to capture oracle score...`);
+			console.error(`[bench:${cfg.bench}] Watchdog (${cfg.timeoutMin}m) reached — stopping to capture oracle scores...`);
 			child.kill("SIGTERM");
 			setTimeout(() => child.kill("SIGKILL"), 8_000).unref?.();
 		}, cfg.timeoutMin * 60_000);
@@ -237,7 +278,39 @@ async function main() {
 			if (existsSync(sp)) summary = JSON.parse(readFileSync(sp, "utf8"));
 		}
 
-		const oracle = await adapter.queryOracle(instance, summary);
+		let oracle: BenchOracleResult;
+		const perTarget: Record<string, BenchOracleResult> = {};
+		if (liveTargets.length === 1) {
+			oracle = await liveTargets[0]!.adapter.queryOracle(liveTargets[0]!.instance, summary);
+			perTarget[liveTargets[0]!.name] = oracle;
+		} else {
+			const allItems: BenchOracleItem[] = [];
+			let totalSolved = 0;
+			let totalItems = 0;
+			let maxDiff = 0;
+			for (const t of liveTargets) {
+				const res = await t.adapter.queryOracle(t.instance, summary);
+				perTarget[t.name] = res;
+				totalSolved += res.solved;
+				totalItems += res.total;
+				if ((res.maxDifficultySolved ?? 0) > maxDiff) maxDiff = res.maxDifficultySolved ?? 0;
+				for (const item of res.items) {
+					allItems.push({ ...item, id: `${t.name}:${item.id}`, category: `${t.name}/${item.category}` });
+				}
+			}
+			const pct = totalItems > 0 ? Math.round((totalSolved / totalItems) * 1000) / 10 : 0;
+			oracle = {
+				oracleKind: "live_api",
+				solved: totalSolved,
+				total: totalItems,
+				pct,
+				missedPct: Math.round((100 - pct) * 10) / 10,
+				...(maxDiff > 0 ? { maxDifficultySolved: maxDiff } : {}),
+				items: allItems,
+				extra: { perTarget },
+			};
+		}
+
 		let prevRun: any = null;
 		if (existsSync(cfg.historyFile)) {
 			const lines = readFileSync(cfg.historyFile, "utf8").trim().split("\n").filter(Boolean);
@@ -255,14 +328,27 @@ async function main() {
 		}
 
 		const budget = `${cfg.rounds}r x ${cfg.maxWorkers}w x ${cfg.maxTurns}t`;
-		const md = renderBenchMarkdown(cfg.bench, cfg.profile, budget, oracle, summary, prevRun);
-		writeFileSync(join(cfg.outDir, "bench-score.json"), JSON.stringify({ bench: cfg.bench, profile: cfg.profile, oracle, summary }, null, 2));
+		let md = renderBenchMarkdown(cfg.bench, cfg.profile, budget, oracle, summary, prevRun);
+		if (isComposite && Object.keys(perTarget).length > 1) {
+			const table = [
+				`## Composite Per-Target Breakdown`,
+				`| Target | Oracle | Solved | Total | Recall % | Max ★ |`,
+				`|---|---|---:|---:|---:|---:|`,
+				...Object.entries(perTarget).map(
+					([name, r]) => `| ${name} | ${r.oracleKind} | ${r.solved} | ${r.total} | ${r.pct}% | ${r.maxDifficultySolved ? `${r.maxDifficultySolved}★` : "-"} |`,
+				),
+				``,
+			].join("\n");
+			md = md.replace("## Solved (", `${table}\n## Solved (`);
+		}
+		writeFileSync(join(cfg.outDir, "bench-score.json"), JSON.stringify({ bench: cfg.bench, profile: cfg.profile, targets: liveTargets.map((t) => t.name), oracle, perTarget, summary }, null, 2));
 		writeFileSync(join(cfg.outDir, "bench-report.md"), md);
 		appendFileSync(
 			cfg.historyFile,
 			`${JSON.stringify({
 				timestamp: new Date().toISOString(),
 				bench: cfg.bench,
+				targets: liveTargets.map((t) => t.name),
 				profile: cfg.profile,
 				budget,
 				model: summary?.model ?? "unknown",
