@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { LlmPool, loadSkills, readLiveStatusSnapshot, TenguOrchestrator } from "@tengu/engine";
+import { LlmPool, loadSkills, readLiveStatusSnapshot, TenguOrchestrator, McpToolBridge, getBuiltinMcpSpecs, loadMcpServerConfigs, type TenguEngineEvent } from "@tengu/engine";
 import { InterceptEngine } from "@tengu/intercept";
 import { exportTaskArchive, ReportGenerator, restoreTaskArchive, ScopeSentrySyncClient, validateTaskArchive, VulnIntelService, type ReportFormat } from "@tengu/ops";
 import { SqliteTenguStore, type ApprovalRequest, type AssetKind } from "@tengu/store";
@@ -211,6 +211,48 @@ async function main(): Promise<void> {
 		},
 	});
 
+
+	// ── External MCP servers (ships with msfmcpd when on PATH; user overlays ~/.tengu/mcp.json) ──
+	// Dangerous MCP tools (module execution, session control) are needed for aux/post modules,
+	// so the msfmcpd spec enables --enable-dangerous-actions. Listeners/reverse shells are
+	// discouraged via prompt guidance; aux/post are the preferred module types.
+	const mcpBridge = new McpToolBridge();
+	const builtinSpecs = getBuiltinMcpSpecs();
+	const userSpecs = loadMcpServerConfigs(tenguHome);
+	const mcpSpecs: typeof builtinSpecs = [...builtinSpecs];
+	for (const u of userSpecs) {
+		const i = mcpSpecs.findIndex((s) => s.name === u.name);
+		if (i >= 0) mcpSpecs[i] = u; // user config wins by name
+		else mcpSpecs.push(u);
+	}
+	let mcpReady: Promise<void> | null = null;
+	const startMcpConnect = (): Promise<void> => {
+		if (mcpReady) return mcpReady;
+		if (mcpSpecs.length === 0) {
+			mcpReady = Promise.resolve();
+			return mcpReady;
+		}
+		mcpReady = (async () => {
+			try {
+				const tools = await mcpBridge.connectSpecs(mcpSpecs, 60_000);
+				orchestrator.setExtraTools(tools);
+				for (const e of mcpBridge.getConnectionErrors()) {
+					console.error(`[mcp] ${e.server}: ${e.error}`);
+				}
+				const connected = mcpBridge.listConnectedServers();
+				if (connected.length > 0) {
+					const summary = connected.map((s) => `${s.name}(${s.toolCount})`).join(", ");
+					const msg = `MCP connected: ${summary}`;
+					console.error(`[mcp] ${msg}`);
+					if (tuiApp) tuiApp.pushEvent({ type: "info", taskId: 0, message: msg, timestamp: new Date().toISOString() } as TenguEngineEvent);
+				}
+			} catch (err) {
+				console.error(`[mcp] bridge error: ${err instanceof Error ? err.message : String(err)}`);
+			}
+		})();
+		return mcpReady;
+	};
+
 	const [cmd, sub, ...rest] = positional;
 
 	const printPrompt = typeof flags.p === "string" ? flags.p : typeof flags.print === "string" ? flags.print : null;
@@ -354,7 +396,9 @@ async function main(): Promise<void> {
 
 			const statusFile = getStatusFilePath(tenguHome, task.id);
 			const startedAt = Date.now();
+			let stopRequested = false;
 			const stopHandler = () => {
+				stopRequested = true;
 				console.error(`[tengu -p] Signal received, stopping task #${task.id}...`);
 				orchestrator.stopTask(task.id);
 			};
@@ -376,7 +420,8 @@ async function main(): Promise<void> {
 			pollTimer.unref?.();
 
 			try {
-				await orchestrator.runTask(task.id, { maxRounds });
+				await startMcpConnect();
+				if (!stopRequested) await orchestrator.runTask(task.id, { maxRounds });
 			} finally {
 				headlessEventHook = null;
 				clearInterval(pollTimer);
@@ -454,12 +499,14 @@ async function main(): Promise<void> {
 				console.log(markdown);
 			}
 		} finally {
+			await mcpBridge.disconnectAll();
 			store.close();
 		}
 		return;
 	}
 
 	if (!cmd || cmd === "tui") {
+		void startMcpConnect();
 		tuiApp = startTenguTui({
 			onRegisterAskHandler: (fn) => {
 				askHandler = fn;
@@ -477,7 +524,8 @@ async function main(): Promise<void> {
 	}
 
 	if (cmd === "rpc") {
-		startJsonRpcServer(store, orchestrator);
+		void startMcpConnect();
+		startJsonRpcServer(store, orchestrator, () => mcpBridge.disconnectAll());
 		return;
 	}
 
@@ -566,15 +614,18 @@ async function main(): Promise<void> {
 						if (orchestrator.isPaused(taskId)) orchestrator.resumeTask(taskId);
 						else orchestrator.pauseTask(taskId);
 					};
+					let stopRequested = false;
 					const handleStop = () => {
+						stopRequested = true;
 						orchestrator.stopTask(taskId);
 					};
 					process.on("SIGUSR1", handlePause);
 					process.on("SIGTERM", handleStop);
 					process.on("SIGINT", handleStop);
 					try {
-						const result = await orchestrator.runTask(taskId, { maxRounds });
-						console.log(JSON.stringify(result, null, 2));
+						void startMcpConnect();
+						const result = stopRequested ? null : await orchestrator.runTask(taskId, { maxRounds });
+						if (result) console.log(JSON.stringify(result, null, 2));
 					} finally {
 						process.off("SIGUSR1", handlePause);
 						process.off("SIGTERM", handleStop);

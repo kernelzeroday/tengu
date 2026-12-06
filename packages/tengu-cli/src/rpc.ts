@@ -192,7 +192,11 @@ export class TenguRpcHandler {
 	}
 }
 
-export function startJsonRpcServer(store: TenguStore, orchestrator?: TenguOrchestrator): void {
+export function startJsonRpcServer(
+	store: TenguStore,
+	orchestrator?: TenguOrchestrator,
+	onClose?: () => void | Promise<void>,
+): void {
 	const handler = new TenguRpcHandler(store, orchestrator);
 	const rl = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
 	let queue = Promise.resolve();
@@ -215,12 +219,19 @@ export function startJsonRpcServer(store: TenguStore, orchestrator?: TenguOrches
 		});
 	});
 	rl.on("close", () => {
-		queue.finally(() => {
-			try {
-				store.close();
-			} catch {
-				// ignore
-			}
-		});
+		queue
+			.catch(() => {})
+			.finally(async () => {
+				try {
+					store.close();
+				} catch {
+					// ignore
+				}
+				try {
+					await onClose?.();
+				} catch {
+					// ignore
+				}
+			});
 	});
 }

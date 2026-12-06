@@ -22,6 +22,7 @@ import {
 	runHttpx,
 	runKatana,
 	runNaabu,
+	runMsfvenom,
 	runShodanCli,
 	runSubfinder,
 	type ShodanAction,
@@ -2003,6 +2004,51 @@ export class TenguToolSet {
 		);
 	}
 
+
+	private msfvenomGenerate(): AgentTool<any> {
+		return makeTool(
+			"msfvenom_generate",
+			"Msfvenom Generate",
+			"Generate Metasploit payloads via the msfvenom CLI (payload generation only — no target interaction, no sessions created). Returns payload text; reverse-shell payloads are discouraged for sessions but are fine to generate.",
+			"parallel",
+			{
+				payload: { type: "string", description: "Payload to generate, e.g. linux/x64/shell_reverse_tcp, windows/meterpreter/reverse_tcp, generic/shell_reverse_tcp, php/meterpreter/reverse_tcp" },
+				format: { type: "string", description: "Output format (c, raw, hex, base64, python, js, sh, ps1, war, aspx, elf, dll, exe, etc. — default c, text-safe)" },
+				arch: { type: "string", description: "Target architecture (x86, x64, arm, mips, ppc, java — default: omit to let the payload decide)" },
+				platform: { type: "string", description: "Target platform (windows, linux, android, php, java, jsp, ... — default: omit to let the payload decide)" },
+				encode: { type: "string", description: "Encoder to use (e.g. x86/shikata_ga_nai, x64/xor)" },
+				lhost: { type: "string", description: "Payload listen host (for reverse-shell payloads), e.g. 10.0.0.5" },
+				lport: { type: "number", description: "Payload listen port (for reverse-shell payloads), 1-65535" },
+				iterations: { type: "number", description: "Number of times to encode (default 1)" },
+				timeout_sec: { type: "number", description: "Timeout in seconds (default 30)" },
+			},
+			["payload"],
+			async (p) => {
+				const res = await runMsfvenom({
+					payload: String(p.payload),
+					format: typeof p.format === "string" && p.format.trim() ? p.format.trim() : "c",
+					arch: typeof p.arch === "string" ? p.arch : undefined,
+					platform: typeof p.platform === "string" ? p.platform : undefined,
+					encode: typeof p.encode === "string" ? p.encode : undefined,
+					lhost: typeof p.lhost === "string" ? p.lhost : undefined,
+					lport: p.lport != null ? Number(p.lport) : undefined,
+					iterations: p.iterations != null ? Number(p.iterations) : undefined,
+					timeoutSec: p.timeout_sec != null ? Number(p.timeout_sec) : 30,
+				});
+				if (!res.ok && !res.payload) {
+					return fail(res.stderr || `msfvenom failed (exit ${res.exitCode})`);
+				}
+				return ok({
+					payload: res.payload,
+					binary: res.binary,
+					exit_code: res.exitCode,
+					duration_ms: res.durationMs,
+					...(res.stderr.trim() ? { warnings: res.stderr.trim().slice(0, 2_000) } : {}),
+				});
+			},
+		);
+	}
+
 	private subfinderEnum(): AgentTool<any> {
 		return makeTool(
 			"subfinder_enum",
@@ -2366,6 +2412,7 @@ export class TenguToolSet {
 			this.getPoc(),
 			this.scanWithNuclei(),
 			this.subfinderEnum(),
+			this.msfvenomGenerate(),
 			this.shodanLookup(),
 			this.httpxProbe(),
 			this.naabuScan(),

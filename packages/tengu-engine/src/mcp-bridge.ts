@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import {
@@ -141,4 +141,33 @@ export class McpToolBridge {
 		const toClose = this.servers.splice(0, this.servers.length);
 		await Promise.allSettled(toClose.map((s) => s.client.close()));
 	}
+}
+
+/**
+ * Returns built-in default MCP server specs that Tengu ships with.
+ * Currently just `msfmcpd` (Metasploit module/session control via MCP) when the
+ * binary is available on PATH. User configs from ~/.tengu/mcp.json are layered
+ * on top of these. Disable via `TENGU_NO_BUILTIN_MCP=1`.
+ */
+export function getBuiltinMcpSpecs(envPath = process.env.PATH ?? ""): McpServerSpec[] {
+	if (process.env.TENGU_NO_BUILTIN_MCP) return [];
+	const dirs = envPath.split(":").filter(Boolean);
+	const found = dirs.some((d) => {
+		try {
+			accessSync(`${d}/msfmcpd`, constants.X_OK);
+			return true;
+		} catch {
+			return false;
+		}
+	});
+	if (!found) return [];
+	return [
+		{
+			name: "msf",
+			transport: "stdio",
+			command: "msfmcpd",
+			args: ["--mcp-transport", "stdio", "--enable-dangerous-actions"],
+			enabled: true,
+		},
+	];
 }

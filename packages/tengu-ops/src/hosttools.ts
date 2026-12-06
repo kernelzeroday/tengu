@@ -23,6 +23,8 @@ const KNOWN_HOST_TOOLS: Array<Omit<HostToolInfo, "path">> = [
 	{ name: "alterx", category: "recon", note: "Subdomain permutation generator" },
 	{ name: "uncover", category: "recon", note: "Exposed host discovery across search engines" },
 	{ name: "shodan", category: "recon", note: "Shodan passive internet intelligence (host, domain, search, stats, count)" },
+	{ name: "msfvenom", category: "scanner", note: "Metasploit Payload Generator (auxiliary/post module generation — avoids sessions, no target interaction)" },
+	{ name: "msfmcpd", category: "scanner", note: "Metasploit MCP server (aux/post modules + session control via MCP)" },
 	{ name: "cloudlist", category: "recon", note: "Multi-cloud asset discovery" },
 	{ name: "dig", category: "network", note: "DNS lookup utility" },
 	{ name: "dnsx", category: "network", note: "Fast multi-purpose DNS toolkit (ProjectDiscovery)" },
