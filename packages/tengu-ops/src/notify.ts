@@ -24,11 +24,57 @@ export function maskSecrets(text: string): string {
 		.replace(/(authorization\s*:\s*bearer\s+)[^\s"']+/gi, "$1***REDACTED***");
 }
 
+export interface NotificationDispatcherOptions {
+	/** When false, rejects loopback and RFC1918/ULA private destinations in addition to metadata/link-local addresses. Defaults to true to permit local relays. */
+	allowPrivateNetwork?: boolean;
+}
+
+const BLOCKED_METADATA_HOSTS = new Set(["169.254.169.254", "metadata.google.internal", "metadata.goog", "0.0.0.0"]);
+
+export function validateNotificationUrl(rawUrl: string, opts: { allowPrivateNetwork?: boolean } = {}): URL {
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		throw new Error(`Invalid notification URL: ${rawUrl}`);
+	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+		throw new Error(`Unsupported notification URL scheme: ${parsed.protocol}`);
+	}
+	const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+	if (!host) throw new Error("Notification URL missing host");
+	if (
+		BLOCKED_METADATA_HOSTS.has(host) ||
+		host.startsWith("169.254.") ||
+		host.startsWith("fe80:") ||
+		host.startsWith("fd00:ec2:")
+	) {
+		throw new Error(`Notification destination blocked (link-local/metadata): ${host}`);
+	}
+	if (opts.allowPrivateNetwork === false) {
+		const isPrivate =
+			host === "localhost" ||
+			host === "::1" ||
+			host.startsWith("127.") ||
+			host.startsWith("10.") ||
+			host.startsWith("192.168.") ||
+			/^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+			host.startsWith("fc") ||
+			host.startsWith("fd");
+		if (isPrivate) {
+			throw new Error(`Notification destination blocked (private/loopback network): ${host}`);
+		}
+	}
+	return parsed;
+}
+
 export class NotificationDispatcher {
 	private readonly store: TenguStore;
+	private readonly allowPrivateNetwork: boolean;
 
-	constructor(store: TenguStore) {
+	constructor(store: TenguStore, options: NotificationDispatcherOptions = {}) {
 		this.store = store;
+		this.allowPrivateNetwork = options.allowPrivateNetwork ?? true;
 	}
 
 	previewPayload(event: NotificationEvent): { type: string; severity: Severity; title: string; body: string; taskId?: number } {
@@ -68,9 +114,10 @@ export class NotificationDispatcher {
 	): Promise<void> {
 		const url = String(ch.config.url ?? ch.config.webhookUrl ?? "");
 		if (ch.kind === "telegram") {
-			const token = String(ch.config.botToken ?? "");
-			const chatId = String(ch.config.chatId ?? "");
-			const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+			const token = String(ch.config.botToken ?? "").trim();
+			const chatId = String(ch.config.chatId ?? "").trim();
+			if (!token || !chatId) throw new Error(`Telegram channel ${ch.name} requires botToken and chatId`);
+			const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
 				method: "POST",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({ chat_id: chatId, text: `[${event.severity.toUpperCase()}] ${title}\n\n${body}` }),
@@ -83,6 +130,7 @@ export class NotificationDispatcher {
 			const relayUrl = String(ch.config.relayUrl ?? ch.config.url ?? "");
 			const to = String(ch.config.to ?? "");
 			if (!relayUrl || !to) throw new Error(`Email channel ${ch.name} requires relayUrl and to`);
+			validateNotificationUrl(relayUrl, { allowPrivateNetwork: this.allowPrivateNetwork });
 			const res = await fetch(relayUrl, {
 				method: "POST",
 				headers: { "content-type": "application/json" },
@@ -93,6 +141,7 @@ export class NotificationDispatcher {
 			return;
 		}
 		if (!url) throw new Error(`Channel ${ch.name} missing webhook URL`);
+		validateNotificationUrl(url, { allowPrivateNetwork: this.allowPrivateNetwork });
 		const payload =
 			ch.kind === "dingtalk" || ch.kind === "wecom"
 				? { msgtype: "markdown", markdown: { title, text: `### ${title}\n\n${body}`, content: `### ${title}\n\n${body}` } }

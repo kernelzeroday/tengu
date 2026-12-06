@@ -20,10 +20,10 @@
     "@tengu/store": "0.1.0",
     "@tengu/intercept": "0.1.0",
     "@tengu/ops": "0.1.0",
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-agent-core": "1.5.2",
-    "@earendil-works/pi-mcp": "1.5.2",
-    "@earendil-works/pi-schema": "1.5.2",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-mcp": "1.8.0",
+    "@earendil-works/pi-schema": "1.8.0",
     "typebox": "*"
   }
 }

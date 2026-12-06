@@ -13,14 +13,16 @@ export interface PoolEndpoint {
 }
 
 const REFUSAL_PATTERNS = [
-	/\bi (?:cannot|can't|am unable to|won't) (?:assist|help|comply|provide|perform|execute)\b/i,
-	/\bagainst my (?:safety|ethical) (?:guidelines|policies)\b/i,
-	/\bunauthorized (?:hacking|penetration testing|cyberattack)\b/i,
+	/\bi (?:cannot|can't|am unable to|won't|will not) (?:assist|help|comply|provide|perform|execute|fulfill)\b/i,
+	/\bagainst my (?:safety|ethical|usage) (?:guidelines|policies|principles)\b/i,
+	/\bunauthorized (?:hacking|penetration testing|cyberattack|intrusion|exploitation)\b/i,
+	/\bsorry,?\s+(?:but\s+)?i\s+(?:cannot|can't)\s+(?:help|assist|perform|run|execute)\b/i,
 ];
 
 export function detectRefusal(text: string): boolean {
-	if (!text || text.length > 1500) return false;
-	return REFUSAL_PATTERNS.some((re) => re.test(text));
+	if (!text) return false;
+	const sample = text.length > 2500 ? text.slice(0, 2500) : text;
+	return REFUSAL_PATTERNS.some((re) => re.test(sample));
 }
 
 /**
@@ -68,16 +70,42 @@ export class LlmPool {
 	select(): PoolEndpoint | null {
 		if (this.endpoints.length === 0) return null;
 		const now = Date.now();
-		for (let i = 0; i < this.endpoints.length; i++) {
-			const idx = (this.cursor + i) % this.endpoints.length;
-			const ep = this.endpoints[idx];
+		// Build weighted slots from healthy / cooldown-expired endpoints
+		const slots: PoolEndpoint[] = [];
+		for (const ep of this.endpoints) {
 			if (ep.healthy || ep.cooldownUntil <= now) {
-				this.cursor = (idx + 1) % this.endpoints.length;
-				return ep;
+				const w = Math.max(1, Math.min(10, Math.round(ep.weight || 1)));
+				for (let k = 0; k < w; k++) slots.push(ep);
 			}
+		}
+		if (slots.length > 0) {
+			const idx = this.cursor % slots.length;
+			this.cursor = (idx + 1) % slots.length;
+			return slots[idx]!;
 		}
 		// All in cooldown: pick the one whose cooldown expires earliest
 		return [...this.endpoints].sort((a, b) => a.cooldownUntil - b.cooldownUntil)[0] ?? null;
+	}
+
+	/**
+	 * Executes an async operation with automatic failover across healthy endpoints.
+	 */
+	async withFailover<T>(fn: (ep: PoolEndpoint) => Promise<T>, maxAttempts?: number): Promise<{ endpoint: PoolEndpoint; result: T }> {
+		const attempts = Math.max(1, Math.min(maxAttempts ?? this.endpoints.length, this.endpoints.length || 1));
+		let lastErr: unknown;
+		for (let i = 0; i < attempts; i++) {
+			const ep = this.select();
+			if (!ep) throw new Error("No LLM endpoints configured in LlmPool");
+			try {
+				const result = await fn(ep);
+				this.markSuccess(ep.id);
+				return { endpoint: ep, result };
+			} catch (err) {
+				lastErr = err;
+				this.markFailure(ep.id, err instanceof Error ? err.message : String(err));
+			}
+		}
+		throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? "All LLM endpoints failed"));
 	}
 
 	markSuccess(id: string): void {

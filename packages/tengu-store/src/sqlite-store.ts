@@ -23,6 +23,7 @@ import type {
 	InterceptScope,
 	LlmUsageRecord,
 	NotificationChannel,
+	Severity,
 	SideQuestion,
 	Task,
 	TaskAuthProfile,
@@ -50,6 +51,7 @@ function parseJson<T>(raw: unknown, fallback: T): T {
 
 export class SqliteTenguStore implements TenguStore {
 	private readonly db: DatabaseSync;
+	private txDepth = 0;
 
 	constructor(dbPath: string) {
 		if (dbPath !== ":memory:") {
@@ -57,12 +59,49 @@ export class SqliteTenguStore implements TenguStore {
 		}
 		this.db = new DatabaseSync(dbPath);
 		this.db.exec("PRAGMA journal_mode = WAL;");
+		this.db.exec("PRAGMA busy_timeout = 5000;");
 		this.db.exec("PRAGMA foreign_keys = ON;");
 		this.initSchema();
 	}
 
 	close(): void {
 		this.db.close();
+	}
+
+	transaction<T>(fn: () => T): T {
+		const isOuter = this.txDepth === 0;
+		const sp = `sp_${this.txDepth}`;
+		this.txDepth++;
+		this.db.exec(isOuter ? "BEGIN IMMEDIATE" : `SAVEPOINT ${sp}`);
+		try {
+			const res = fn();
+			this.db.exec(isOuter ? "COMMIT" : `RELEASE SAVEPOINT ${sp}`);
+			return res;
+		} catch (err) {
+			try {
+				this.db.exec(isOuter ? "ROLLBACK" : `ROLLBACK TO SAVEPOINT ${sp}`);
+				if (!isOuter) this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+			} catch {
+				// ignore rollback error if connection closed
+			}
+			throw err;
+		} finally {
+			this.txDepth--;
+		}
+	}
+
+	private getAncestorTaskIds(taskId: number, maxDepth = 8): number[] {
+		const ancestors: number[] = [];
+		const visited = new Set<number>([taskId]);
+		let current = this.getTask(taskId);
+		while (current?.parentTaskId != null && ancestors.length < maxDepth) {
+			const pid = current.parentTaskId;
+			if (visited.has(pid)) break;
+			visited.add(pid);
+			ancestors.push(pid);
+			current = this.getTask(pid);
+		}
+		return ancestors;
 	}
 
 	private initSchema(): void {
@@ -462,39 +501,41 @@ export class SqliteTenguStore implements TenguStore {
 		maxWorkers?: number;
 		maxTurns?: number;
 	}): Task {
-		const ts = nowIso();
-		const res = this.db
-			.prepare(
-				`INSERT INTO tasks (
-					name, description, company_id, parent_task_id, category, status,
-					autopilot, coverage_enabled, scope_write_guard, scope_inherit_writes,
-					max_workers, max_turns, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
-				input.name,
-				input.description ?? "",
-				input.companyId ?? null,
-				input.parentTaskId ?? null,
-				input.category ?? "pentest",
-				input.autopilot === false ? 0 : 1,
-				input.coverageEnabled === false ? 0 : 1,
-				input.scopeWriteGuard === false ? 0 : 1,
-				input.scopeInheritWrites ? 1 : 0,
-				input.maxWorkers ?? 3,
-				input.maxTurns ?? 24,
-				ts,
-				ts,
-			);
-		const task = this.getTask(Number(res.lastInsertRowid))!;
-		this.addExplorationNode({
-			taskId: task.id,
-			kind: "begin",
-			state: "done",
-			summary: `Task initialized: ${task.name}`,
-			payload: { description: task.description },
+		return this.transaction(() => {
+			const ts = nowIso();
+			const res = this.db
+				.prepare(
+					`INSERT INTO tasks (
+						name, description, company_id, parent_task_id, category, status,
+						autopilot, coverage_enabled, scope_write_guard, scope_inherit_writes,
+						max_workers, max_turns, created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					input.name,
+					input.description ?? "",
+					input.companyId ?? null,
+					input.parentTaskId ?? null,
+					input.category ?? "pentest",
+					input.autopilot === false ? 0 : 1,
+					input.coverageEnabled === false ? 0 : 1,
+					input.scopeWriteGuard === false ? 0 : 1,
+					input.scopeInheritWrites ? 1 : 0,
+					input.maxWorkers ?? 3,
+					input.maxTurns ?? 24,
+					ts,
+					ts,
+				);
+			const task = this.getTask(Number(res.lastInsertRowid))!;
+			this.addExplorationNode({
+				taskId: task.id,
+				kind: "begin",
+				state: "done",
+				summary: `Task initialized: ${task.name}`,
+				payload: { description: task.description },
+			});
+			return task;
 		});
-		return task;
 	}
 
 	getTask(id: number): Task | null {
@@ -511,10 +552,16 @@ export class SqliteTenguStore implements TenguStore {
 
 	updateTaskStatus(id: number, status: TaskStatus): Task | null {
 		const ts = nowIso();
-		const completedAt = status === "completed" || status === "failed" || status === "stopped" ? ts : null;
-		this.db
-			.prepare("UPDATE tasks SET status = ?, updated_at = ?, completed_at = COALESCE(?, completed_at) WHERE id = ?")
-			.run(status, ts, completedAt, id);
+		const isTerminal = status === "completed" || status === "failed" || status === "stopped";
+		if (isTerminal) {
+			this.db
+				.prepare("UPDATE tasks SET status = ?, updated_at = ?, completed_at = ? WHERE id = ?")
+				.run(status, ts, ts, id);
+		} else {
+			this.db
+				.prepare("UPDATE tasks SET status = ?, updated_at = ?, completed_at = NULL WHERE id = ?")
+				.run(status, ts, id);
+		}
 		return this.getTask(id);
 	}
 
@@ -571,15 +618,17 @@ export class SqliteTenguStore implements TenguStore {
 	}
 
 	setTaskConstraints(taskId: number, constraints: string[]): TaskConstraint[] {
-		const ts = nowIso();
-		this.db.prepare("DELETE FROM task_constraints WHERE task_id = ?").run(taskId);
-		const stmt = this.db.prepare(
-			"INSERT INTO task_constraints (task_id, text, enforced, created_at) VALUES (?, ?, 1, ?)",
-		);
-		for (const c of constraints) {
-			if (c.trim()) stmt.run(taskId, c.trim(), ts);
-		}
-		return this.listTaskConstraints(taskId);
+		return this.transaction(() => {
+			const ts = nowIso();
+			this.db.prepare("DELETE FROM task_constraints WHERE task_id = ?").run(taskId);
+			const stmt = this.db.prepare(
+				"INSERT INTO task_constraints (task_id, text, enforced, created_at) VALUES (?, ?, 1, ?)",
+			);
+			for (const c of constraints) {
+				if (c.trim()) stmt.run(taskId, c.trim(), ts);
+			}
+			return this.listTaskConstraints(taskId);
+		});
 	}
 
 	listTaskConstraints(taskId: number): TaskConstraint[] {
@@ -686,37 +735,39 @@ export class SqliteTenguStore implements TenguStore {
 			source?: string;
 		}>,
 	): AssetNode[] {
-		const ts = nowIso();
-		const out: AssetNode[] = [];
-		const insert = this.db.prepare(
-			`INSERT INTO assets (company_id, task_id, kind, value, normalized_key, label, metadata_json, source, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(normalized_key) DO UPDATE SET
-			   company_id = COALESCE(excluded.company_id, assets.company_id),
-			   task_id = COALESCE(excluded.task_id, assets.task_id),
-			   label = CASE WHEN excluded.label != '' THEN excluded.label ELSE assets.label END,
-			   metadata_json = excluded.metadata_json,
-			   updated_at = excluded.updated_at`,
-		);
-		const selectByKey = this.db.prepare("SELECT * FROM assets WHERE normalized_key = ?");
-		for (const a of assets) {
-			const key = normalizeAssetKey(a.kind, a.value);
-			insert.run(
-				a.companyId ?? null,
-				a.taskId ?? null,
-				a.kind,
-				a.value.trim(),
-				key,
-				a.label ?? "",
-				JSON.stringify(a.metadata ?? {}),
-				a.source ?? "agent",
-				ts,
-				ts,
+		return this.transaction(() => {
+			const ts = nowIso();
+			const out: AssetNode[] = [];
+			const insert = this.db.prepare(
+				`INSERT INTO assets (company_id, task_id, kind, value, normalized_key, label, metadata_json, source, created_at, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(normalized_key) DO UPDATE SET
+				   company_id = COALESCE(excluded.company_id, assets.company_id),
+				   task_id = COALESCE(excluded.task_id, assets.task_id),
+				   label = CASE WHEN excluded.label != '' THEN excluded.label ELSE assets.label END,
+				   metadata_json = CASE WHEN excluded.metadata_json != '{}' THEN excluded.metadata_json ELSE assets.metadata_json END,
+				   updated_at = excluded.updated_at`,
 			);
-			const row = selectByKey.get(key) as Record<string, unknown> | undefined;
-			if (row) out.push(this.mapAsset(row));
-		}
-		return out;
+			const selectByKey = this.db.prepare("SELECT * FROM assets WHERE normalized_key = ?");
+			for (const a of assets) {
+				const key = normalizeAssetKey(a.kind, a.value);
+				insert.run(
+					a.companyId ?? null,
+					a.taskId ?? null,
+					a.kind,
+					a.value.trim(),
+					key,
+					a.label ?? "",
+					JSON.stringify(a.metadata ?? {}),
+					a.source ?? "agent",
+					ts,
+					ts,
+				);
+				const row = selectByKey.get(key) as Record<string, unknown> | undefined;
+				if (row) out.push(this.mapAsset(row));
+			}
+			return out;
+		});
 	}
 
 	getAsset(id: number): AssetNode | null {
@@ -764,13 +815,16 @@ export class SqliteTenguStore implements TenguStore {
 	}
 
 	markAssetsTested(assetIds: number[], intentId: number | null = null): void {
-		const ts = nowIso();
-		const stmt = this.db.prepare(
-			"UPDATE assets SET tested = 1, tested_by_intent_id = COALESCE(?, tested_by_intent_id), updated_at = ? WHERE id = ?",
-		);
-		for (const id of assetIds) {
-			stmt.run(intentId, ts, id);
-		}
+		if (assetIds.length === 0) return;
+		this.transaction(() => {
+			const ts = nowIso();
+			const stmt = this.db.prepare(
+				"UPDATE assets SET tested = 1, tested_by_intent_id = COALESCE(?, tested_by_intent_id), updated_at = ? WHERE id = ?",
+			);
+			for (const id of assetIds) {
+				stmt.run(intentId, ts, id);
+			}
+		});
 	}
 
 	addAssetEdge(
@@ -805,38 +859,44 @@ export class SqliteTenguStore implements TenguStore {
 		outgoing: Array<{ edge: AssetEdge; asset: AssetNode }>;
 	} {
 		const outRows = this.db
-			.prepare("SELECT * FROM asset_edges WHERE from_asset_id = ?")
+			.prepare(
+				`SELECT
+				   e.id AS e_id, e.from_asset_id AS e_from, e.to_asset_id AS e_to,
+				   e.relation AS e_relation, e.metadata_json AS e_meta, e.created_at AS e_created,
+				   a.*
+				 FROM asset_edges e
+				 JOIN assets a ON a.id = e.to_asset_id
+				 WHERE e.from_asset_id = ?`,
+			)
 			.all(assetId) as Record<string, unknown>[];
 		const inRows = this.db
-			.prepare("SELECT * FROM asset_edges WHERE to_asset_id = ?")
+			.prepare(
+				`SELECT
+				   e.id AS e_id, e.from_asset_id AS e_from, e.to_asset_id AS e_to,
+				   e.relation AS e_relation, e.metadata_json AS e_meta, e.created_at AS e_created,
+				   a.*
+				 FROM asset_edges e
+				 JOIN assets a ON a.id = e.from_asset_id
+				 WHERE e.to_asset_id = ?`,
+			)
 			.all(assetId) as Record<string, unknown>[];
 
-		const toEdge = (r: Record<string, unknown>): AssetEdge => ({
-			id: Number(r.id),
-			fromAssetId: Number(r.from_asset_id),
-			toAssetId: Number(r.to_asset_id),
-			relation: String(r.relation),
-			metadata: parseJson<Record<string, unknown>>(r.metadata_json, {}),
-			createdAt: String(r.created_at),
+		const mapPair = (r: Record<string, unknown>): { edge: AssetEdge; asset: AssetNode } => ({
+			edge: {
+				id: Number(r.e_id),
+				fromAssetId: Number(r.e_from),
+				toAssetId: Number(r.e_to),
+				relation: String(r.e_relation),
+				metadata: parseJson<Record<string, unknown>>(r.e_meta, {}),
+				createdAt: String(r.e_created),
+			},
+			asset: this.mapAsset(r),
 		});
 
-		const outgoing = outRows
-			.map((r) => {
-				const edge = toEdge(r);
-				const asset = this.getAsset(edge.toAssetId);
-				return asset ? { edge, asset } : null;
-			})
-			.filter((x): x is { edge: AssetEdge; asset: AssetNode } => x !== null);
-
-		const incoming = inRows
-			.map((r) => {
-				const edge = toEdge(r);
-				const asset = this.getAsset(edge.fromAssetId);
-				return asset ? { edge, asset } : null;
-			})
-			.filter((x): x is { edge: AssetEdge; asset: AssetNode } => x !== null);
-
-		return { incoming, outgoing };
+		return {
+			incoming: inRows.map(mapPair),
+			outgoing: outRows.map(mapPair),
+		};
 	}
 
 	getAssetCoverage(taskId: number): AssetCoverageSummary {
@@ -1057,14 +1117,23 @@ export class SqliteTenguStore implements TenguStore {
 		const goals = this.listExplorationNodes({ taskId, kind: "goal", limit: 50 }).nodes;
 		const intentsRaw = this.listExplorationNodes({ taskId, kind: "intent", limit: 100 }).nodes;
 		const ownFacts = this.listExplorationNodes({ taskId, kind: "fact", limit: 15 }).nodes;
-		const inheritedFacts =
-			task?.parentTaskId != null
-				? this.listExplorationNodes({ taskId: task.parentTaskId, kind: "fact", limit: 10 }).nodes.map((n) => ({
-						...n,
-						inherited: true,
-						sourceTaskId: task.parentTaskId,
-					}))
-				: [];
+		const ancestorIds = this.getAncestorTaskIds(taskId);
+		const inheritedFacts: ExplorationNode[] = [];
+		for (const ancestorId of ancestorIds) {
+			if (inheritedFacts.length >= 15) break;
+			const parentFacts = this.listExplorationNodes({
+				taskId: ancestorId,
+				kind: "fact",
+				limit: Math.max(1, 15 - inheritedFacts.length),
+			}).nodes;
+			for (const n of parentFacts) {
+				inheritedFacts.push({
+					...n,
+					inherited: true,
+					sourceTaskId: ancestorId,
+				});
+			}
+		}
 		const recentFacts = [...ownFacts, ...inheritedFacts];
 		const hints = this.listExplorationNodes({ taskId, kind: "hint", limit: 20 }).nodes;
 		const findings = this.listFindings(taskId);
@@ -1083,6 +1152,13 @@ export class SqliteTenguStore implements TenguStore {
 			...(typeof n.payload.wallMs === "number" ? { wallMs: n.payload.wallMs } : {}),
 		}));
 
+		const authProfiles = this.listAuthProfiles(taskId).map((p) => ({
+			id: p.id,
+			name: p.name,
+			role: p.role,
+			authType: p.authType,
+		}));
+
 		return {
 			taskId,
 			goals,
@@ -1091,6 +1167,7 @@ export class SqliteTenguStore implements TenguStore {
 			recentFacts,
 			findings,
 			hints,
+			authProfiles,
 			coverage: task?.coverageEnabled ? this.getAssetCoverage(taskId) : null,
 		};
 	}
@@ -1162,18 +1239,15 @@ export class SqliteTenguStore implements TenguStore {
 	}
 
 	listFindings(taskId?: number): Finding[] {
-		const task = taskId != null ? this.getTask(taskId) : null;
-		const rows =
-			taskId != null
-				? task?.parentTaskId != null
-					? (this.db
-							.prepare("SELECT * FROM findings WHERE task_id = ? OR task_id = ? ORDER BY id DESC")
-							.all(taskId, task.parentTaskId) as Record<string, unknown>[])
-					: (this.db.prepare("SELECT * FROM findings WHERE task_id = ? ORDER BY id DESC").all(taskId) as Record<
-							string,
-							unknown
-						>[])
-				: (this.db.prepare("SELECT * FROM findings ORDER BY id DESC").all() as Record<string, unknown>[]);
+		if (taskId == null) {
+			const rows = this.db.prepare("SELECT * FROM findings ORDER BY id DESC").all() as Record<string, unknown>[];
+			return rows.map((r) => this.mapFinding(r));
+		}
+		const taskIds = [taskId, ...this.getAncestorTaskIds(taskId)];
+		const placeholders = taskIds.map(() => "?").join(", ");
+		const rows = this.db
+			.prepare(`SELECT * FROM findings WHERE task_id IN (${placeholders}) ORDER BY id DESC`)
+			.all(...taskIds) as Record<string, unknown>[];
 		return rows.map((r) => this.mapFinding(r));
 	}
 
@@ -1181,6 +1255,76 @@ export class SqliteTenguStore implements TenguStore {
 		const ts = nowIso();
 		this.db.prepare("UPDATE findings SET status = ?, updated_at = ? WHERE id = ?").run(status, ts, id);
 		return this.getFinding(id);
+	}
+
+	linkArtifactToFinding(findingId: number, artifactId: number): Finding | null {
+		const existing = this.getFinding(findingId);
+		if (!existing) return null;
+		const ids = new Set(existing.evidenceIds);
+		ids.add(artifactId);
+		const ts = nowIso();
+		this.db
+			.prepare("UPDATE findings SET evidence_ids_json = ?, updated_at = ? WHERE id = ?")
+			.run(JSON.stringify([...ids]), ts, findingId);
+		return this.getFinding(findingId);
+	}
+
+	upgradeFindingSeverity(findingId: number, severity: Severity): Finding | null {
+		const existing = this.getFinding(findingId);
+		if (!existing) return null;
+		const rank: Record<Severity, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
+		if ((rank[severity] ?? 0) <= (rank[existing.severity] ?? 0)) return existing;
+		const ts = nowIso();
+		this.db
+			.prepare("UPDATE findings SET severity = ?, updated_at = ? WHERE id = ?")
+			.run(severity, ts, findingId);
+		return this.getFinding(findingId);
+	}
+
+	mergeFindingUpdate(
+		findingId: number,
+		patch: {
+			severity?: Severity;
+			title?: string;
+			summary?: string;
+			evidenceIds?: number[];
+			assetIds?: number[];
+			additionalEvidence?: string;
+		},
+	): Finding | null {
+		const existing = this.getFinding(findingId);
+		if (!existing) return null;
+		const rank: Record<Severity, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
+		const nextSev =
+			patch.severity && (rank[patch.severity] ?? 0) > (rank[existing.severity] ?? 0)
+				? patch.severity
+				: existing.severity;
+		const nextEvidenceIds = [...new Set([...existing.evidenceIds, ...(patch.evidenceIds ?? [])])];
+		const nextAssetIds = [...new Set([...existing.assetIds, ...(patch.assetIds ?? [])])];
+		const nextTitle = patch.title?.trim() || existing.title;
+		const nextSummary = patch.summary?.trim() || existing.summary;
+		let nextEvidence = existing.evidence;
+		if (patch.additionalEvidence?.trim() && !existing.evidence.includes(patch.additionalEvidence.trim().slice(0, 120))) {
+			nextEvidence = `${existing.evidence}\n\n--- Additional Corroborating Evidence ---\n${patch.additionalEvidence.trim()}`.slice(0, 32_000);
+		}
+		const ts = nowIso();
+		this.db
+			.prepare(
+				`UPDATE findings
+				 SET severity = ?, title = ?, summary = ?, evidence = ?, evidence_ids_json = ?, asset_ids_json = ?, updated_at = ?
+				 WHERE id = ?`,
+			)
+			.run(
+				nextSev,
+				nextTitle,
+				nextSummary,
+				nextEvidence,
+				JSON.stringify(nextEvidenceIds),
+				JSON.stringify(nextAssetIds),
+				ts,
+				findingId,
+			);
+		return this.getFinding(findingId);
 	}
 
 	findByFingerprint(fingerprint: string): Finding | null {
@@ -1792,42 +1936,45 @@ export class SqliteTenguStore implements TenguStore {
 	}
 
 	upsertVulnIntel(entries: VulnIntelEntry[]): number {
-		const stmt = this.db.prepare(
-			`INSERT INTO vuln_intel (
-				id, source, cve_id, title, severity, cvss, affected_product,
-				affected_versions, description, references_json, poc_template, published_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(id) DO UPDATE SET
-				title = excluded.title,
-				severity = excluded.severity,
-				cvss = excluded.cvss,
-				affected_product = excluded.affected_product,
-				affected_versions = excluded.affected_versions,
-				description = excluded.description,
-				references_json = excluded.references_json,
-				poc_template = excluded.poc_template,
-				updated_at = excluded.updated_at`,
-		);
-		let count = 0;
-		for (const e of entries) {
-			stmt.run(
-				e.id,
-				e.source,
-				e.cveId,
-				e.title,
-				e.severity,
-				e.cvss,
-				e.affectedProduct,
-				e.affectedVersions,
-				e.description,
-				JSON.stringify(e.references),
-				e.pocTemplate,
-				e.publishedAt,
-				e.updatedAt || nowIso(),
+		if (entries.length === 0) return 0;
+		return this.transaction(() => {
+			const stmt = this.db.prepare(
+				`INSERT INTO vuln_intel (
+					id, source, cve_id, title, severity, cvss, affected_product,
+					affected_versions, description, references_json, poc_template, published_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET
+					title = excluded.title,
+					severity = excluded.severity,
+					cvss = excluded.cvss,
+					affected_product = excluded.affected_product,
+					affected_versions = excluded.affected_versions,
+					description = excluded.description,
+					references_json = excluded.references_json,
+					poc_template = excluded.poc_template,
+					updated_at = excluded.updated_at`,
 			);
-			count++;
-		}
-		return count;
+			let count = 0;
+			for (const e of entries) {
+				stmt.run(
+					e.id,
+					e.source,
+					e.cveId,
+					e.title,
+					e.severity,
+					e.cvss,
+					e.affectedProduct,
+					e.affectedVersions,
+					e.description,
+					JSON.stringify(e.references),
+					e.pocTemplate,
+					e.publishedAt,
+					e.updatedAt || nowIso(),
+				);
+				count++;
+			}
+			return count;
+		});
 	}
 
 	searchVulnIntel(query: string, limit = 20): VulnIntelEntry[] {

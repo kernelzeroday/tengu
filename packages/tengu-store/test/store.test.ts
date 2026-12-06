@@ -93,6 +93,23 @@ test("Cross-task inheritance surfaces parent facts (inherited=true) and findings
 		assert.equal(inherited!.sourceTaskId, parent.id);
 		assert.equal(ov.findings.length, 1);
 		assert.equal(ov.findings[0]!.title, "Parent Finding");
+
+		// Multi-level grandchild inheritance
+		const grandChild = store.createTask({ name: "Grandchild Task", parentTaskId: child.id });
+		const gOv = store.getGraphOverview(grandChild.id);
+		assert.ok(gOv.recentFacts.some((f) => f.inherited && f.sourceTaskId === parent.id && f.summary.includes("Caddy")));
+		assert.ok(gOv.findings.some((f) => f.title === "Parent Finding"));
+
+		// Status transition back to running clears stale completedAt
+		store.updateTaskStatus(parent.id, "completed");
+		assert.ok(store.getTask(parent.id)?.completedAt !== null);
+		store.updateTaskStatus(parent.id, "running");
+		assert.equal(store.getTask(parent.id)?.completedAt, null);
+
+		// Upsert preserves metadata when omitted
+		store.upsertAssets([{ taskId: parent.id, kind: "domain", value: "keep.example.com", metadata: { waf: "cloudflare" } }]);
+		const updated = store.upsertAssets([{ taskId: parent.id, kind: "domain", value: "keep.example.com" }])[0]!;
+		assert.equal(updated.metadata.waf, "cloudflare");
 	} finally {
 		store.close();
 	}

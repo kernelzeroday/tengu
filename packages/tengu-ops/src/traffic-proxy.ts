@@ -2,6 +2,16 @@ import { maskSecrets } from "./notify.ts";
 import { createServer, type Server } from "node:http";
 import type { TenguStore, TrafficRecord } from "@tengu/store";
 
+const MAX_PROXY_REQ_BYTES = 10 * 1024 * 1024;
+const HOP_BY_HOP_OR_DECOMPRESSED = new Set([
+	"content-encoding",
+	"transfer-encoding",
+	"content-length",
+	"connection",
+	"keep-alive",
+	"proxy-connection",
+]);
+
 export class TrafficRecorderProxy {
 	private readonly store: TenguStore;
 	private server: Server | null = null;
@@ -14,6 +24,9 @@ export class TrafficRecorderProxy {
 	async start(taskId: number, host = "127.0.0.1", port = 0): Promise<{ host: string; port: number }> {
 		if (this.server) throw new Error("TrafficRecorderProxy is already running");
 		const server = createServer((req, res) => {
+			req.on("error", () => {
+				if (!res.writableEnded) res.destroy();
+			});
 			const targetUrl = req.url ?? "/";
 			if (!/^https?:\/\//i.test(targetUrl)) {
 				res.writeHead(400, { "content-type": "text/plain" });
@@ -21,8 +34,22 @@ export class TrafficRecorderProxy {
 				return;
 			}
 			const chunks: Buffer[] = [];
-			req.on("data", (c: Buffer) => chunks.push(c));
+			let receivedBytes = 0;
+			let abortedTooLarge = false;
+			req.on("data", (c: Buffer) => {
+				if (abortedTooLarge) return;
+				receivedBytes += c.length;
+				if (receivedBytes > MAX_PROXY_REQ_BYTES) {
+					abortedTooLarge = true;
+					res.writeHead(413, { "content-type": "text/plain" });
+					res.end("Request body too large");
+					req.destroy();
+					return;
+				}
+				chunks.push(c);
+			});
 			req.on("end", async () => {
+				if (abortedTooLarge) return;
 				const reqBody = Buffer.concat(chunks).toString("utf8");
 				const reqHeaders: Record<string, string> = {};
 				for (const [k, v] of Object.entries(req.headers)) {
@@ -37,12 +64,18 @@ export class TrafficRecorderProxy {
 						headers: reqHeaders,
 						body: req.method === "GET" || req.method === "HEAD" ? undefined : reqBody,
 						redirect: "manual",
+						signal: AbortSignal.timeout(30_000),
 					});
 					const respBuf = Buffer.from(await upstream.arrayBuffer());
 					const respHeaders: Record<string, string> = {};
+					const forwardHeaders: Record<string, string> = {};
 					upstream.headers.forEach((v, k) => {
 						respHeaders[k] = v;
+						if (!HOP_BY_HOP_OR_DECOMPRESSED.has(k.toLowerCase())) {
+							forwardHeaders[k] = v;
+						}
 					});
+					forwardHeaders["content-length"] = String(respBuf.length);
 					this.store.addTrafficRecord({
 						taskId,
 						intentId: null,
@@ -57,11 +90,15 @@ export class TrafficRecorderProxy {
 						responseBody: respBuf.toString("utf8").slice(0, 65_536),
 						durationMs: Date.now() - start,
 					});
-					res.writeHead(upstream.status, respHeaders);
-					res.end(respBuf);
+					if (!res.writableEnded) {
+						res.writeHead(upstream.status, forwardHeaders);
+						res.end(respBuf);
+					}
 				} catch (err) {
-					res.writeHead(502, { "content-type": "text/plain" });
-					res.end(err instanceof Error ? err.message : String(err));
+					if (!res.writableEnded) {
+						res.writeHead(502, { "content-type": "text/plain" });
+						res.end(err instanceof Error ? err.message : String(err));
+					}
 				}
 			});
 		});
@@ -80,6 +117,9 @@ export class TrafficRecorderProxy {
 		if (!this.server) return;
 		const s = this.server;
 		this.server = null;
+		if (typeof s.closeAllConnections === "function") {
+			s.closeAllConnections();
+		}
 		await new Promise<void>((resolve) => s.close(() => resolve()));
 	}
 }

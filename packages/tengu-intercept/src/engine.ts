@@ -37,8 +37,18 @@ export interface InterceptEngineOptions {
 	nonInteractiveAskDefault?: "deny" | "allow";
 }
 
+function safeSerializeArgs(toolArgs: unknown): string {
+	if (typeof toolArgs === "string") return toolArgs;
+	try {
+		return JSON.stringify(toolArgs ?? {});
+	} catch {
+		return String(toolArgs);
+	}
+}
+
 function ruleMatches(rule: InterceptRule, toolName: string, serializedArgs: string, targetHost?: string): boolean {
 	if (!rule.enabled) return false;
+	if (!rule.pattern) return false;
 	if (rule.scope === "asset" && rule.assetPattern) {
 		if (!targetHost) return false;
 		try {
@@ -49,6 +59,9 @@ function ruleMatches(rule: InterceptRule, toolName: string, serializedArgs: stri
 	}
 	const haystack = rule.target === "tool_name" ? toolName : serializedArgs;
 	if (rule.matchType === "string") {
+		if (rule.target === "tool_name") {
+			return haystack.toLowerCase() === rule.pattern.toLowerCase();
+		}
 		return haystack === rule.pattern || haystack.includes(rule.pattern);
 	}
 	try {
@@ -84,7 +97,7 @@ export class InterceptEngine {
 	}
 
 	async evaluate(ctx: InterceptContext): Promise<InterceptDecision> {
-		const serializedArgs = typeof ctx.toolArgs === "string" ? ctx.toolArgs : JSON.stringify(ctx.toolArgs ?? {});
+		const serializedArgs = safeSerializeArgs(ctx.toolArgs);
 		const staticSignals = analyzeToolInputStatic(ctx.toolName, serializedArgs);
 
 		// 1. Scope boundary guard
@@ -122,6 +135,59 @@ export class InterceptEngine {
 		const rawRules = this.store.listInterceptRules({ taskId: ctx.taskId, enabledOnly: true });
 		const classRank = (r: InterceptRule) => (r.action === "deny" || r.ruleClass === "hard_deny" ? 0 : r.action === "judge" ? 1 : r.action === "ask" ? 2 : 3);
 		const rules = [...rawRules].sort((a, b) => classRank(a) - classRank(b) || b.priority - a.priority);
+		let lastApprovedDecision: InterceptDecision | null = null;
+		let operatorApproved = false;
+
+		const runAskFallback = async (rule: InterceptRule, approval: ApprovalRequest, contextNote: string): Promise<InterceptDecision> => {
+			if (!this.ask) {
+				const allow = this.nonInteractiveAskDefault === "allow";
+				this.store.resolveApprovalRequest(
+					approval.id,
+					allow ? "approved" : "denied",
+					"non_interactive_default",
+					`${contextNote}; non-interactive default=${this.nonInteractiveAskDefault}`,
+				);
+				return {
+					allowed: allow,
+					action: "ask",
+					reason: `${contextNote}; non-interactive default=${this.nonInteractiveAskDefault}`,
+					ruleName: rule.name,
+					approvalId: approval.id,
+					staticSignals,
+				};
+			}
+			try {
+				const decision = await this.ask(approval);
+				const approved = Boolean(decision?.approved);
+				if (approved) operatorApproved = true;
+				this.store.resolveApprovalRequest(
+					approval.id,
+					approved ? "approved" : "denied",
+					decision?.decidedBy ?? "operator",
+					decision?.reason ?? contextNote,
+				);
+				return {
+					allowed: approved,
+					action: "ask",
+					reason: decision?.reason || (approved ? "Approved by operator" : "Denied by operator"),
+					ruleName: rule.name,
+					approvalId: approval.id,
+					staticSignals,
+				};
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				this.store.resolveApprovalRequest(approval.id, "denied", "ask_error_fallback", msg);
+				return {
+					allowed: false,
+					action: "ask",
+					reason: `Approval handler error (fail-closed): ${msg}`,
+					ruleName: rule.name,
+					approvalId: approval.id,
+					staticSignals,
+				};
+			}
+		};
+
 		for (const rule of rules) {
 			if (!ruleMatches(rule, ctx.toolName, serializedArgs, ctx.targetUrlOrHost)) continue;
 
@@ -163,6 +229,12 @@ export class InterceptEngine {
 				});
 
 				if (!this.judge) {
+					if (rule.timeoutAction === "ask") {
+						const askRes = await runAskFallback(rule, approval, "No LLM judge configured; escalated to operator");
+						if (!askRes.allowed) return askRes;
+						lastApprovedDecision = askRes;
+						continue;
+					}
 					const fallbackAllow = rule.timeoutAction === "allow";
 					this.store.resolveApprovalRequest(
 						approval.id,
@@ -170,7 +242,7 @@ export class InterceptEngine {
 						"judge_unavailable",
 						`No LLM judge configured; applied fallback action: ${rule.timeoutAction}`,
 					);
-					return {
+					const res: InterceptDecision = {
 						allowed: fallbackAllow,
 						action: "judge",
 						reason: `No LLM judge configured; fallback=${rule.timeoutAction}`,
@@ -178,19 +250,31 @@ export class InterceptEngine {
 						approvalId: approval.id,
 						staticSignals,
 					};
+					if (!res.allowed) return res;
+					lastApprovedDecision = res;
+					continue;
 				}
 
 				const timeoutMs = (rule.timeoutEnabled && rule.timeoutSeconds > 0 ? rule.timeoutSeconds : 20) * 1000;
 				const controller = new AbortController();
-				const timer = setTimeout(() => controller.abort(), timeoutMs);
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				const timeoutPromise = new Promise<never>((_, reject) => {
+					timer = setTimeout(() => {
+						controller.abort();
+						reject(new Error(`Judge timed out after ${timeoutMs}ms`));
+					}, timeoutMs);
+				});
 				try {
-					const verdict = await this.judge({
-						rule,
-						toolName: ctx.toolName,
-						serializedArgs,
-						staticSignals,
-						signal: controller.signal,
-					});
+					const verdict = await Promise.race([
+						this.judge({
+							rule,
+							toolName: ctx.toolName,
+							serializedArgs,
+							staticSignals,
+							signal: controller.signal,
+						}),
+						timeoutPromise,
+					]);
 					this.store.resolveApprovalRequest(
 						approval.id,
 						verdict.allow ? "approved" : "denied",
@@ -198,7 +282,7 @@ export class InterceptEngine {
 						verdict.reason,
 						verdict.rawOutput ?? "",
 					);
-					return {
+					const res: InterceptDecision = {
 						allowed: verdict.allow,
 						action: "judge",
 						reason: verdict.reason,
@@ -206,16 +290,25 @@ export class InterceptEngine {
 						approvalId: approval.id,
 						staticSignals,
 					};
+					if (!res.allowed) return res;
+					lastApprovedDecision = res;
+					continue;
 				} catch (err) {
-					const fallbackAllow = rule.timeoutAction === "allow";
 					const errMsg = err instanceof Error ? err.message : String(err);
+					if (rule.timeoutAction === "ask") {
+						const askRes = await runAskFallback(rule, approval, `Judge failed/timed out (${errMsg}); escalated to operator`);
+						if (!askRes.allowed) return askRes;
+						lastApprovedDecision = askRes;
+						continue;
+					}
+					const fallbackAllow = rule.timeoutAction === "allow";
 					this.store.resolveApprovalRequest(
 						approval.id,
 						"timed_out",
 						"judge_timeout",
 						`Judge failed/timed out (${errMsg}); applied fallback=${rule.timeoutAction}`,
 					);
-					return {
+					const res: InterceptDecision = {
 						allowed: fallbackAllow,
 						action: "judge",
 						reason: `Judge failed/timed out (${errMsg}); fallback=${rule.timeoutAction}`,
@@ -223,8 +316,11 @@ export class InterceptEngine {
 						approvalId: approval.id,
 						staticSignals,
 					};
+					if (!res.allowed) return res;
+					lastApprovedDecision = res;
+					continue;
 				} finally {
-					clearTimeout(timer);
+					if (timer) clearTimeout(timer);
 				}
 			}
 
@@ -243,82 +339,40 @@ export class InterceptEngine {
 					decidedBy: "",
 				});
 
-				if (!this.ask) {
-					const allow = this.nonInteractiveAskDefault === "allow";
-					this.store.resolveApprovalRequest(
-						approval.id,
-						allow ? "approved" : "denied",
-						"non_interactive_default",
-						`Non-interactive mode default: ${this.nonInteractiveAskDefault}`,
-					);
-					return {
-						allowed: allow,
-						action: "ask",
-						reason: `Operator confirmation required (${rule.name}); non-interactive default=${this.nonInteractiveAskDefault}`,
-						ruleName: rule.name,
-						approvalId: approval.id,
-						staticSignals,
-					};
-				}
-
-				try {
-					const decision = await this.ask(approval);
-					const approved = Boolean(decision?.approved);
-					this.store.resolveApprovalRequest(
-						approval.id,
-						approved ? "approved" : "denied",
-						decision?.decidedBy ?? "operator",
-						decision?.reason ?? "",
-					);
-					return {
-						allowed: approved,
-						action: "ask",
-						reason: decision?.reason || (approved ? "Approved by operator" : "Denied by operator"),
-						ruleName: rule.name,
-						approvalId: approval.id,
-						staticSignals,
-					};
-				} catch (err) {
-					const msg = err instanceof Error ? err.message : String(err);
-					this.store.resolveApprovalRequest(approval.id, "denied", "ask_error_fallback", msg);
-					return {
-						allowed: false,
-						action: "ask",
-						reason: `Approval handler error (fail-closed): ${msg}`,
-						ruleName: rule.name,
-						approvalId: approval.id,
-						staticSignals,
-					};
-				}
+				const askRes = await runAskFallback(rule, approval, `Operator confirmation required (${rule.name})`);
+				if (!askRes.allowed) return askRes;
+				lastApprovedDecision = askRes;
 			}
 		}
 
-		// 3. Critical static risk signal fallback if no explicit rule matched
-		const highSignal = staticSignals.find((s) => s.severity === "critical" || s.severity === "high");
-		if (highSignal) {
-			const approval = this.store.createApprovalRequest({
-				taskId: ctx.taskId,
-				intentId: ctx.intentId ?? null,
-				ruleId: null,
-				ruleName: `static_${highSignal.code}`,
-				toolName: ctx.toolName,
-				toolInput: serializedArgs,
-				action: "deny",
-				status: "denied",
-				reason: highSignal.detail,
-				judgeOutput: "",
-				decidedBy: "static_analyzer",
-			});
-			return {
-				allowed: false,
-				action: "deny",
-				reason: `Blocked by static analyzer (${highSignal.code}): ${highSignal.detail}`,
-				ruleName: `static_${highSignal.code}`,
-				approvalId: approval.id,
-				staticSignals,
-			};
+		// 3. Critical static risk signal fallback (unless explicitly approved by operator)
+		if (!operatorApproved) {
+			const highSignal = staticSignals.find((s) => s.severity === "critical" || s.severity === "high");
+			if (highSignal) {
+				const approval = this.store.createApprovalRequest({
+					taskId: ctx.taskId,
+					intentId: ctx.intentId ?? null,
+					ruleId: null,
+					ruleName: `static_${highSignal.code}`,
+					toolName: ctx.toolName,
+					toolInput: serializedArgs,
+					action: "deny",
+					status: "denied",
+					reason: highSignal.detail,
+					judgeOutput: "",
+					decidedBy: "static_analyzer",
+				});
+				return {
+					allowed: false,
+					action: "deny",
+					reason: `Blocked by static analyzer (${highSignal.code}): ${highSignal.detail}`,
+					ruleName: `static_${highSignal.code}`,
+					approvalId: approval.id,
+					staticSignals,
+				};
+			}
 		}
 
-		return { allowed: true, action: "allow", reason: "No intercept rule triggered", staticSignals };
+		return lastApprovedDecision ?? { allowed: true, action: "allow", reason: "No intercept rule triggered", staticSignals };
 	}
 }

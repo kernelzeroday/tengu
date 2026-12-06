@@ -16,10 +16,22 @@ import {
 	probeHttpTargets,
 	ReportGenerator,
 	type ReportFormat,
+	runAsnmap,
+	runCdncheck,
+	runDnsx,
+	runHttpx,
+	runKatana,
+	runNaabu,
+	runSubfinder,
+	runTlsx,
+	runUrlfinder,
 	ScriptWorkspace,
 	VulnIntelService,
 } from "@tengu/ops";
-import type { AssetKind, InterceptAction, InterceptClass, Severity, TenguStore } from "@tengu/store";
+import { checkTargetScope, type AssetKind, type Finding, type InterceptAction, type InterceptClass, type Severity, type TenguStore } from "@tengu/store";
+import { dispatchChainIntent } from "./chain.ts";
+import { checkDimensionZeroYield, inferDimension, normalizeDimension } from "./dimension.ts";
+import { fallbackCurateFinding, type FindingCuratorFn } from "./finding-curator.ts";
 import { findSkill, formatSkillIndex, renderSkillPlaybook } from "./skills.ts";
 
 export interface TenguToolContext {
@@ -42,10 +54,26 @@ export interface TenguToolContext {
 	onResumeEngagement?: (taskId: number) => boolean;
 	onStopEngagement?: (taskId: number) => boolean;
 	onTaskChanged?: (taskId: number) => void;
+	/** Optional LLM-backed Finding Curator mini-worker for semantic dedup & severity calibration. */
+	findingCurator?: FindingCuratorFn;
+	/** Optional callback fired whenever a finding is created or merged (used for live sibling sync). */
+	onFindingRecorded?: (finding: Finding, merged: boolean, reason?: string) => void;
+	/** Optional extra tools (e.g. from McpToolBridge) exposed to Planner, Worker, and Chat agents. */
+	extraTools?: AgentTool<any>[];
+	/** Optional directory containing custom `<id>/SKILL.md` playbooks. */
+	customSkillsDir?: string;
+	/** Enable automatic HTTP/HTTPS probing on newly inserted domain/subdomain/url assets. */
+	httpAutoProbe?: boolean;
 }
 
+const MAX_TOOL_RESULT_CHARS = 24_000;
+
 function ok(data: unknown): AgentToolResult {
-	const text = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+	const raw = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+	const text =
+		raw.length > MAX_TOOL_RESULT_CHARS
+			? `${raw.slice(0, MAX_TOOL_RESULT_CHARS)}\n\n[...truncated ${raw.length - MAX_TOOL_RESULT_CHARS} chars of tool output to stay within LLM context budget; use js_audit, save_evidence, or targeted queries for large bodies...]`
+			: raw;
 	return { content: [{ type: "text", text }], details: data as never };
 }
 
@@ -187,25 +215,80 @@ export class TenguToolSet {
 				summary: { type: "string", description: "Clear, actionable pentest objective for the worker" },
 				asset_ids: { type: "array", items: { type: "number" }, description: "Target asset IDs" },
 				parent_ids: { type: "array", items: { type: "number" }, description: "Upstream node IDs this intent derives from" },
-				priority: { type: "number", description: "Optional priority (1-100)" },
+				priority: { type: "number", description: "Priority 0-10 (higher runs first)" },
+				dimension: {
+					type: "string",
+					description: "Attack dimension (recon, authz, injection, upload, ssrf, rce, cred-reuse, data-export, payment, privesc, lateral)",
+				},
+				hypothesis: { type: "string", description: "Testable hypothesis grounded in existing facts" },
+				success_criteria: { type: "string", description: "Concrete definition of done / expected proof" },
+				continues: { type: "array", items: { type: "number" }, description: "Upstream intent IDs being continued (max depth 3)" },
 			},
 			["summary"],
 			(p) => {
 				const assetIds = Array.isArray(p.asset_ids) ? p.asset_ids.map(Number) : [];
+				const continues = Array.isArray(p.continues) ? p.continues.map(Number).filter(Number.isFinite) : [];
+				const maxQueue = 8; // Pojun default: defaultIntentQueueLimit = 8
+				const allIntents = this.ctx.store.listExplorationNodes({ taskId: this.ctx.taskId, kind: "intent", limit: 200 }).nodes;
+				const activeCount = allIntents.filter((n) => n.state === "open" || n.state === "running").length;
+				if (activeCount >= maxQueue) {
+					return fail(
+						`Intent queue pacing limit reached (${activeCount}/${maxQueue} open+running). Wait for active workers to finish or retire stale open intents with retire_intent before adding more.`,
+					);
+				}
+
+				const dimension = normalizeDimension(typeof p.dimension === "string" ? p.dimension : "") || inferDimension(String(p.summary));
+				const zeroCheck = checkDimensionZeroYield(this.ctx.store, this.ctx.taskId, assetIds, dimension);
+				if (zeroCheck.blocked) {
+					return fail(
+						`Dimension zero-yield guard: asset #${zeroCheck.assetId} already had ${zeroCheck.zeroYieldCount} zero-yield intents in dimension "${dimension}". Pivot to a different attack dimension or target.`,
+					);
+				}
+
+				let continuationDepth = 0;
+				for (const cid of continues) {
+					const prev = this.ctx.store.getExplorationNode(cid);
+					if (!prev || prev.kind !== "intent") {
+						return fail(`continues #${cid} is not a valid existing intent node`);
+					}
+					if (prev.state === "running") {
+						return fail(`continues #${cid} is still running — wait for it to finish before continuing`);
+					}
+					const prevDepth = Number((prev.payload as Record<string, unknown>)?.continuation_depth ?? 0);
+					continuationDepth = Math.max(continuationDepth, prevDepth + 1);
+				}
+				if (continuationDepth > 3) {
+					return fail(`Continuation depth limit (3) reached — pivot to a new attack vector or target instead of continuing again`);
+				}
+				const payload: Record<string, unknown> = {
+					summary: String(p.summary),
+					asset_ids: assetIds,
+					priority: p.priority ?? 5,
+					dimension,
+				};
+				if (typeof p.hypothesis === "string" && p.hypothesis.trim()) payload.hypothesis = p.hypothesis.trim();
+				if (typeof p.success_criteria === "string" && p.success_criteria.trim()) payload.success_criteria = p.success_criteria.trim();
+				if (continues.length > 0) {
+					payload.continues = continues;
+					payload.continuation_depth = continuationDepth;
+				}
 				const node = this.ctx.store.addExplorationNode({
 					taskId: this.ctx.taskId,
 					kind: "intent",
 					state: "open",
 					summary: String(p.summary),
 					assetIds,
-					payload: { summary: String(p.summary), asset_ids: assetIds, priority: p.priority ?? 50 },
+					payload,
 				});
 				if (Array.isArray(p.parent_ids)) {
 					for (const pid of p.parent_ids) {
 						this.ctx.store.addExplorationEdge(this.ctx.taskId, Number(pid), node.id, "derives");
 					}
 				}
-				return ok({ intent_id: node.id, state: node.state, summary: node.summary });
+				for (const cid of continues) {
+					this.ctx.store.addExplorationEdge(this.ctx.taskId, cid, node.id, "derives");
+				}
+				return ok({ intent_id: node.id, state: node.state, summary: node.summary, dimension, continuation_depth: continuationDepth });
 			},
 		);
 	}
@@ -406,24 +489,97 @@ export class TenguToolSet {
 				cvss: { type: "number", description: "CVSS 3.1 score (0-10)" },
 			},
 			["title", "severity", "summary", "evidence"],
-			(p) => {
+			async (p) => {
 				const assetIds = Array.isArray(p.asset_ids) ? p.asset_ids.map(Number) : [];
-				const evidenceIds = Array.isArray(p.evidence_ids) ? p.evidence_ids.map(Number) : [];
-				const vulnClass = String(p.vuln_class ?? "other").toLowerCase();
+				const evidenceIds = Array.isArray(p.evidence_ids) ? p.evidence_ids.map(Number).filter(Number.isFinite) : [];
+				const vulnClass = String(p.vuln_class ?? "other").toLowerCase().replace(/_/g, "-");
+				const rawEvidence = String(p.evidence ?? "");
+
+				// Auto-persist raw evidence text into SHA-256 EvidenceStore if no artifact IDs were passed
+				// (eliminates wasted follow-up evidence-linking workers).
+				if (evidenceIds.length === 0 && rawEvidence.trim().length > 0) {
+					try {
+						const safeSlug = String(p.title)
+							.toLowerCase()
+							.replace(/[^a-z0-9]+/g, "-")
+							.replace(/^-|-$/g, "")
+							.slice(0, 48) || "finding";
+						const artifact = this.ctx.evidence.saveText({
+							taskId: this.ctx.taskId,
+							intentId: this.ctx.intentId ?? null,
+							name: `evidence-${safeSlug}.txt`,
+							content: [
+								`Title: ${String(p.title)}`,
+								`Class: ${vulnClass} | Severity: ${String(p.severity)}`,
+								p.reproduction ? `Reproduction:\n${String(p.reproduction)}\n` : "",
+								`Evidence:\n${rawEvidence}`,
+							]
+								.filter(Boolean)
+								.join("\n"),
+							description: `Auto-captured PoC evidence for: ${String(p.title).slice(0, 120)}`,
+						});
+						evidenceIds.push(artifact.id);
+					} catch {
+						// Best-effort; never block finding submission
+					}
+				}
+
+				const candidate = {
+					title: String(p.title),
+					vulnClass,
+					severity: String(p.severity) as Severity,
+					summary: String(p.summary),
+					description: String(p.description ?? ""),
+					reproduction: String(p.reproduction ?? ""),
+					evidence: rawEvidence,
+				};
+				const existingFindings = this.ctx.store.listFindings(this.ctx.taskId);
+				const decision = this.ctx.findingCurator
+					? await this.ctx.findingCurator(candidate, existingFindings)
+					: fallbackCurateFinding(candidate, existingFindings);
+
+				if (decision.action === "merge" && decision.targetFindingId != null) {
+					const updated =
+						this.ctx.store.mergeFindingUpdate?.(decision.targetFindingId, {
+							severity: decision.severity,
+							title: decision.mergedTitle,
+							summary: decision.mergedSummary,
+							evidenceIds,
+							assetIds,
+							additionalEvidence: rawEvidence,
+						}) ?? this.ctx.store.getFinding(decision.targetFindingId);
+					if (updated) {
+						if (assetIds.length > 0) {
+							this.ctx.store.markAssetsTested(assetIds, this.ctx.intentId ?? null);
+						}
+						this.ctx.onFindingRecorded?.(updated, true, decision.reason);
+						return ok({
+							finding_id: updated.id,
+							merged: true,
+							duplicate: true,
+							severity: updated.severity,
+							curator_used_llm: decision.usedLlm,
+							reason: decision.reason,
+							message: `Merged into existing finding #${updated.id} (${updated.title})`,
+							evidence_ids: updated.evidenceIds,
+						});
+					}
+				}
+
+				const finalSeverity = decision.severity;
 				const fingerprint = createHash("sha256")
-					.update(`${vulnClass}|${String(p.title).toLowerCase().trim()}|${assetIds.sort().join(",")}`)
+					.update(`${vulnClass}|${String(p.title).toLowerCase().trim()}`)
 					.digest("hex")
 					.slice(0, 24);
-				const duplicate = this.ctx.store.findByFingerprint(fingerprint);
 
 				const node = this.ctx.store.addExplorationNode({
 					taskId: this.ctx.taskId,
 					kind: "finding",
 					state: "open",
-					summary: `[${String(p.severity).toUpperCase()}] ${String(p.title)}`,
+					summary: `[${finalSeverity.toUpperCase()}] ${String(p.title)}`,
 					assetIds,
 					workerId: this.ctx.workerId ?? "",
-					payload: { vuln_class: vulnClass, severity: p.severity, summary: p.summary },
+					payload: { vuln_class: vulnClass, severity: finalSeverity, summary: p.summary },
 				});
 				if (this.ctx.intentId) {
 					this.ctx.store.addExplorationEdge(this.ctx.taskId, this.ctx.intentId, node.id, "yields");
@@ -434,13 +590,13 @@ export class TenguToolSet {
 					intentId: this.ctx.intentId ?? null,
 					title: String(p.title),
 					vulnClass,
-					severity: String(p.severity) as Severity,
+					severity: finalSeverity,
 					status: "open",
 					summary: String(p.summary),
 					description: String(p.description ?? ""),
 					reproduction: String(p.reproduction ?? ""),
 					remediation: String(p.remediation ?? ""),
-					evidence: String(p.evidence),
+					evidence: rawEvidence,
 					evidenceIds,
 					assetIds,
 					cvss: p.cvss != null ? Number(p.cvss) : null,
@@ -450,10 +606,27 @@ export class TenguToolSet {
 				if (assetIds.length > 0) {
 					this.ctx.store.markAssetsTested(assetIds, this.ctx.intentId ?? null);
 				}
+				const chain = dispatchChainIntent(this.ctx.store, {
+					taskId: this.ctx.taskId,
+					vulnClass,
+					title: finding.title,
+					summary: finding.summary,
+					severity: finding.severity,
+					assetIds,
+					findingId: finding.id,
+					findingNodeId: node.id,
+					intentId: this.ctx.intentId ?? null,
+				});
+				this.ctx.onFindingRecorded?.(finding, false, decision.reason);
 				return ok({
 					finding_id: finding.id,
 					finding_node_id: node.id,
-					duplicate_of: duplicate ? duplicate.id : null,
+					severity: finding.severity,
+					evidence_ids: finding.evidenceIds,
+					curator_used_llm: decision.usedLlm,
+					reason: decision.reason,
+					...(chain.chainIntentId ? { chain_intent_id: chain.chainIntentId, chain_dimension: chain.nextDimension, chain_note: chain.note } : {}),
+					duplicate_of: null,
 				});
 			},
 		);
@@ -600,7 +773,7 @@ export class TenguToolSet {
 					source: this.ctx.workerId || "agent",
 				}));
 				const inserted = this.ctx.store.upsertAssets(items);
-				new AssetEnricher(this.ctx.store).enrichInBackground(inserted);
+				new AssetEnricher(this.ctx.store, { httpProbe: this.ctx.httpAutoProbe }).enrichInBackground(inserted);
 				return ok({ count: inserted.length, assets: inserted });
 			},
 		);
@@ -728,6 +901,8 @@ export class TenguToolSet {
 				source_path: { type: "string", description: "Optional local file path to archive instead of text content" },
 				kind: { type: "string", description: "Artifact kind (text, http, screenshot, poc, log)" },
 				description: { type: "string" },
+				finding_id: { type: "number", description: "Optional finding ID to automatically attach this artifact to" },
+				finding_ids: { type: "array", items: { type: "number" }, description: "Optional finding IDs to attach this artifact to" },
 			},
 			["name"],
 			(p) => {
@@ -748,7 +923,18 @@ export class TenguToolSet {
 							kind: p.kind,
 							description: p.description,
 						});
-				return ok(art);
+				const linkedFindings: number[] = [];
+				const targetFids = new Set<number>();
+				if (p.finding_id != null) targetFids.add(Number(p.finding_id));
+				if (Array.isArray(p.finding_ids)) {
+					for (const fid of p.finding_ids) targetFids.add(Number(fid));
+				}
+				for (const fid of targetFids) {
+					if (Number.isInteger(fid) && fid > 0 && this.ctx.store.linkArtifactToFinding?.(fid, art.id)) {
+						linkedFindings.push(fid);
+					}
+				}
+				return ok({ ...art, linked_findings: linkedFindings });
 			},
 		);
 	}
@@ -785,6 +971,28 @@ export class TenguToolSet {
 
 	// ── HTTP / Auth / Diff / Contract / Probe / JS Audit (7) ──────────────
 
+	private markUrlTested(url: string): void {
+		try {
+			const parsed = new URL(url);
+			const normFull = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "").toLowerCase();
+			const normPath = parsed.pathname.replace(/\/+$/, "").toLowerCase();
+			const assets = this.ctx.store.listAssets({ taskId: this.ctx.taskId, tested: false });
+			const matchedIds: number[] = [];
+			for (const a of assets) {
+				if (a.kind !== "site" && a.kind !== "endpoint") continue;
+				const v = a.value.trim().replace(/\/+$/, "").toLowerCase();
+				if (v === normFull || v === normPath || v === url.trim().replace(/\/+$/, "").toLowerCase()) {
+					matchedIds.push(a.id);
+				}
+			}
+			if (matchedIds.length > 0) {
+				this.ctx.store.markAssetsTested(matchedIds, this.ctx.intentId ?? null);
+			}
+		} catch {
+			// ignore invalid URL
+		}
+	}
+
 	private httpRequest(): AgentTool<any> {
 		return makeTool(
 			"http_request",
@@ -800,20 +1008,22 @@ export class TenguToolSet {
 				timeout_ms: { type: "number" },
 			},
 			["url"],
-			async (p) =>
-				ok(
-					await executeHttpRequest({
-						url: String(p.url),
-						method: p.method,
-						headers: p.headers,
-						body: p.body,
-						followRedirects: p.follow_redirects,
-						timeoutMs: p.timeout_ms,
-						store: this.ctx.store,
-						taskId: this.ctx.taskId,
-						intentId: this.ctx.intentId,
-					}),
-				),
+			async (p) => {
+				const url = String(p.url);
+				const res = await executeHttpRequest({
+					url,
+					method: p.method,
+					headers: p.headers,
+					body: p.body,
+					followRedirects: p.follow_redirects,
+					timeoutMs: p.timeout_ms,
+					store: this.ctx.store,
+					taskId: this.ctx.taskId,
+					intentId: this.ctx.intentId,
+				});
+				this.markUrlTested(url);
+				return ok(res);
+			},
 		);
 	}
 
@@ -865,19 +1075,21 @@ export class TenguToolSet {
 				body: { type: "string" },
 			},
 			["profile_name", "url"],
-			async (p) =>
-				ok(
-					await executeAuthRequest({
-						store: this.ctx.store,
-						taskId: this.ctx.taskId,
-						intentId: this.ctx.intentId,
-						profileName: String(p.profile_name),
-						url: String(p.url),
-						method: p.method,
-						headers: p.headers,
-						body: p.body,
-					}),
-				),
+			async (p) => {
+				const url = String(p.url);
+				const res = await executeAuthRequest({
+					store: this.ctx.store,
+					taskId: this.ctx.taskId,
+					intentId: this.ctx.intentId,
+					profileName: String(p.profile_name),
+					url,
+					method: p.method,
+					headers: p.headers,
+					body: p.body,
+				});
+				this.markUrlTested(url);
+				return ok(res);
+			},
 		);
 	}
 
@@ -900,18 +1112,50 @@ export class TenguToolSet {
 		return makeTool(
 			"api_contract",
 			"API Contract",
-			"Fetch or parse an OpenAPI/Swagger JSON contract and list all endpoints and parameters.",
+			"Fetch or parse an OpenAPI/Swagger JSON contract, list all endpoints and parameters, and auto-persist in-scope endpoints into the Asset Graph.",
 			"parallel",
 			{
 				url: { type: "string", description: "URL to OpenAPI/Swagger JSON" },
 				raw_json: { type: "string", description: "Raw OpenAPI/Swagger JSON string" },
+				persist_assets: { type: "boolean", description: "Auto-insert discovered endpoints into Asset Graph (default true)" },
 			},
 			[],
 			async (p) => {
 				const raw = p.raw_json
 					? String(p.raw_json)
 					: (await executeHttpRequest({ url: String(p.url), store: this.ctx.store, taskId: this.ctx.taskId })).body;
-				return ok(parseApiContract(raw));
+				const parsed = parseApiContract(raw);
+				let persistedAssets = 0;
+				if (p.persist_assets !== false && parsed.endpoints.length > 0) {
+					let origin = "";
+					if (p.url) {
+						try {
+							origin = new URL(String(p.url)).origin;
+						} catch {
+							// ignore
+						}
+					}
+					const toInsert = parsed.endpoints
+						.slice(0, 150)
+						.map((ep) => ({
+							value: origin && ep.path.startsWith("/") ? `${origin}${ep.path}` : ep.path,
+							method: ep.method,
+						}))
+						.filter((ep) => !this.assertTargetsInScope([ep.value]));
+					if (toInsert.length > 0) {
+						const inserted = this.ctx.store.upsertAssets(
+							toInsert.map((ep) => ({
+								taskId: this.ctx.taskId,
+								kind: "endpoint" as const,
+								value: ep.value,
+								label: `${ep.method} (OpenAPI)`,
+								source: "api_contract",
+							})),
+						);
+						persistedAssets = inserted.length;
+					}
+				}
+				return ok({ ...parsed, persistedAssets });
 			},
 		);
 	}
@@ -935,18 +1179,105 @@ export class TenguToolSet {
 		return makeTool(
 			"js_audit",
 			"JS Audit",
-			"Fetch or analyze JavaScript code to extract API endpoints, hardcoded secrets, and DOM XSS sinks.",
+			"Fetch or analyze JavaScript (or an HTML page, automatically fetching its same-origin <script src> bundles like main.js) to extract API endpoints, SPA routes, hardcoded secrets, and DOM XSS sinks, auto-persisting in-scope endpoints into the Asset Graph.",
 			"parallel",
 			{
-				url: { type: "string", description: "URL of JS file to fetch" },
+				url: { type: "string", description: "URL of JS file or HTML page to fetch and audit" },
 				code: { type: "string", description: "Raw JS source to analyze" },
+				persist_assets: { type: "boolean", description: "Auto-insert discovered endpoints into Asset Graph (default true)" },
 			},
 			[],
 			async (p) => {
 				const source = p.code
 					? String(p.code)
 					: (await executeHttpRequest({ url: String(p.url), store: this.ctx.store, taskId: this.ctx.taskId })).body;
-				return ok(auditJavaScriptSource(source));
+				const audit = auditJavaScriptSource(source);
+				const endpointSet = new Set<string>(audit.endpoints);
+				const secretMap = new Map<string, { kind: string; match: string }>(
+					audit.secrets.map((s) => [`${s.kind}:${s.match}`, s]),
+				);
+				const sinkMap = new Map<string, { sink: string; snippet: string }>(
+					audit.sinks.map((s) => [`${s.sink}:${s.snippet}`, s]),
+				);
+				const auditedScripts: string[] = [];
+
+				// If given an HTML page URL, auto-discover and audit same-origin <script src> bundles (prioritizing main/app/bundle)
+				if (!p.code && p.url && /<(?:!doctype\s+html|html|head|script)\b/i.test(source)) {
+					try {
+						const baseUrl = new URL(String(p.url));
+						const scriptUrls = new Set<string>();
+						for (const m of source.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi)) {
+							try {
+								const resolved = new URL(m[1], baseUrl);
+								if (resolved.origin === baseUrl.origin && !this.assertTargetsInScope([resolved.href])) {
+									scriptUrls.add(resolved.href);
+								}
+							} catch {
+								// ignore malformed src
+							}
+						}
+						const scoreScript = (u: string): number => {
+							const lower = u.toLowerCase();
+							if (/\b(main|app|bundle|index)[^/]*\.m?js/.test(lower)) return 0;
+							if (/chunk|routes|api/.test(lower)) return 1;
+							if (/polyfill|runtime|vendor/.test(lower)) return 3;
+							return 2;
+						};
+						const prioritized = [...scriptUrls].sort((a, b) => scoreScript(a) - scoreScript(b)).slice(0, 5);
+						for (const scriptUrl of prioritized) {
+							try {
+								const res = await executeHttpRequest({ url: scriptUrl, store: this.ctx.store, taskId: this.ctx.taskId });
+								if (res.status >= 200 && res.status < 400 && res.body) {
+									auditedScripts.push(scriptUrl);
+									const sub = auditJavaScriptSource(res.body);
+									for (const ep of sub.endpoints) endpointSet.add(ep);
+									for (const sec of sub.secrets) secretMap.set(`${sec.kind}:${sec.match}`, sec);
+									for (const sink of sub.sinks) sinkMap.set(`${sink.sink}:${sink.snippet}`, sink);
+								}
+							} catch {
+								// ignore individual script fetch failure
+							}
+						}
+					} catch {
+						// ignore base URL parse error
+					}
+				}
+
+				const mergedAudit = {
+					endpoints: [...endpointSet].slice(0, 120),
+					secrets: [...secretMap.values()].slice(0, 50),
+					sinks: [...sinkMap.values()].slice(0, 50),
+					...(auditedScripts.length > 0 ? { auditedScripts } : {}),
+				};
+
+				let persistedAssets = 0;
+				if (p.persist_assets !== false && mergedAudit.endpoints.length > 0) {
+					let origin = "";
+					if (p.url) {
+						try {
+							origin = new URL(String(p.url)).origin;
+						} catch {
+							// ignore
+						}
+					}
+					const toInsert = mergedAudit.endpoints
+						.slice(0, 100)
+						.map((ep) => (origin && ep.startsWith("/") ? `${origin}${ep}` : ep))
+						.filter((ep) => !this.assertTargetsInScope([ep]));
+					if (toInsert.length > 0) {
+						const inserted = this.ctx.store.upsertAssets(
+							toInsert.map((ep) => ({
+								taskId: this.ctx.taskId,
+								kind: "endpoint" as const,
+								value: ep,
+								label: "js_audit",
+								source: "js_audit",
+							})),
+						);
+						persistedAssets = inserted.length;
+					}
+				}
+				return ok({ ...mergedAudit, persistedAssets });
 			},
 		);
 	}
@@ -1199,25 +1530,49 @@ export class TenguToolSet {
 						return ok({ blocked: true, action: decision.action, rule: decision.ruleName ?? null, reason: decision.reason });
 					}
 				}
-				const timeoutMs = Number(p.timeout_ms ?? 30_000);
+				const timeoutMs = Math.min(300_000, Math.max(1_000, Number(p.timeout_ms ?? 30_000)));
 				return new Promise<AgentToolResult>((resolve) => {
 					const child = spawn("bash", ["-lc", String(p.command)], {
 						cwd: this.ctx.runDir,
 						stdio: ["ignore", "pipe", "pipe"],
+						detached: true,
 					});
 					let stdout = "";
 					let stderr = "";
-					const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+					let settled = false;
+					const finish = (code: number, timedOut = false) => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(timer);
+						child.stdout?.destroy();
+						child.stderr?.destroy();
+						resolve(ok({ exit_code: code, ...(timedOut ? { timed_out: true } : {}), stdout, stderr }));
+					};
+					const killTree = () => {
+						if (child.pid) {
+							try {
+								process.kill(-child.pid, "SIGKILL");
+							} catch {
+								try {
+									child.kill("SIGKILL");
+								} catch {
+									// already exited
+								}
+							}
+						}
+					};
+					const timer = setTimeout(() => {
+						killTree();
+						finish(-1, true);
+					}, timeoutMs);
 					child.stdout?.on("data", (d: Buffer) => {
 						if (stdout.length < 64_000) stdout += d.toString("utf8");
 					});
 					child.stderr?.on("data", (d: Buffer) => {
 						if (stderr.length < 32_000) stderr += d.toString("utf8");
 					});
-					child.on("close", (code) => {
-						clearTimeout(timer);
-						resolve(ok({ exit_code: code ?? -1, stdout, stderr }));
-					});
+					child.on("close", (code) => finish(code ?? -1));
+					child.on("error", () => finish(-1, false));
 				});
 			},
 		);
@@ -1415,6 +1770,311 @@ export class TenguToolSet {
 	}
 
 
+	private resumeEngagementTool(): AgentTool<any> {
+		return makeTool(
+			"resume_engagement",
+			"Resume Engagement",
+			"Resume a paused autonomous engagement.",
+			"sequential",
+			{ task_id: { type: "number" } },
+			[],
+			(p) => {
+				const tid = p.task_id != null ? Number(p.task_id) : this.ctx.taskId;
+				const resumed = this.ctx.onResumeEngagement ? this.ctx.onResumeEngagement(tid) : false;
+				return ok({ taskId: tid, resumed });
+			},
+		);
+	}
+
+	// ── ProjectDiscovery (pdtm) Native Recon & Probing Tools (9) ─────────
+
+	private assertTargetsInScope(targets: string[]): string | null {
+		const task = this.ctx.store.getTask(this.ctx.taskId);
+		const rules = [
+			...this.ctx.store.listTaskScope(this.ctx.taskId),
+			...(task?.companyId ? this.ctx.store.listCompanyScope(task.companyId) : []),
+		];
+		if (rules.length === 0) return null;
+		for (const t of targets) {
+			const check = checkTargetScope(t, rules);
+			if (!check.inScope) {
+				return check.excludedBy
+					? `Target "${t}" is excluded by scope rule: ${check.excludedBy}`
+					: `Target "${t}" is outside authorized task/company scope.`;
+			}
+		}
+		return null;
+	}
+
+	private subfinderEnum(): AgentTool<any> {
+		return makeTool(
+			"subfinder_enum",
+			"Subfinder Enum",
+			"Run ProjectDiscovery subfinder to passively enumerate subdomains for an authorized domain and auto-persist them into the Asset Graph.",
+			"parallel",
+			{
+				domain: { type: "string", description: "Target root domain (e.g. example.com)" },
+				all: { type: "boolean", description: "Use all passive sources (slower, broader)" },
+				timeout_sec: { type: "number", description: "Timeout in seconds (default 60)" },
+				persist_assets: { type: "boolean", description: "Auto-insert discovered subdomains into Asset Graph (default true)" },
+			},
+			["domain"],
+			async (p) => {
+				const domain = String(p.domain);
+				const scopeErr = this.assertTargetsInScope([domain]);
+				if (scopeErr) return fail(scopeErr);
+				return ok(
+					await runSubfinder({
+						domain,
+						all: Boolean(p.all),
+						timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 60,
+						store: this.ctx.store,
+						taskId: this.ctx.taskId,
+						persistAssets: p.persist_assets !== false,
+					}),
+				);
+			},
+		);
+	}
+
+	private httpxProbe(): AgentTool<any> {
+		return makeTool(
+			"httpx_probe",
+			"HTTPX Probe",
+			"Run ProjectDiscovery httpx to probe hosts/URLs with tech fingerprinting, title, server, status code, and CDN detection, auto-persisting live sites into the Asset Graph.",
+			"parallel",
+			{
+				targets: { type: "array", items: { type: "string" }, description: "Hosts or URLs to probe" },
+				follow_redirects: { type: "boolean" },
+				tech_detect: { type: "boolean", description: "Enable Wappalyzer-style tech detection (default true)" },
+				timeout_sec: { type: "number" },
+				persist_assets: { type: "boolean" },
+			},
+			["targets"],
+			async (p) => {
+				const targets = Array.isArray(p.targets) ? p.targets.map(String) : [];
+				const scopeErr = this.assertTargetsInScope(targets);
+				if (scopeErr) return fail(scopeErr);
+				return ok(
+					await runHttpx({
+						targets,
+						followRedirects: Boolean(p.follow_redirects),
+						techDetect: p.tech_detect !== false,
+						timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 60,
+						store: this.ctx.store,
+						taskId: this.ctx.taskId,
+						persistAssets: p.persist_assets !== false,
+					}),
+				);
+			},
+		);
+	}
+
+	private naabuScan(): AgentTool<any> {
+		return makeTool(
+			"naabu_scan",
+			"Naabu Port Scan",
+			"Run ProjectDiscovery naabu fast port scanner against authorized hosts/IPs and auto-persist discovered ports into the Asset Graph.",
+			"sequential",
+			{
+				targets: { type: "array", items: { type: "string" }, description: "Hosts or IPs to scan" },
+				ports: { type: "string", description: "Port list or range (e.g. '80,443,8080' or '1-1000')" },
+				top_ports: { type: "string", description: "Top ports preset ('100', '1000', 'full')" },
+				rate: { type: "number", description: "Packets per second rate limit" },
+				timeout_sec: { type: "number" },
+				persist_assets: { type: "boolean" },
+			},
+			["targets"],
+			async (p) => {
+				const targets = Array.isArray(p.targets) ? p.targets.map(String) : [];
+				const scopeErr = this.assertTargetsInScope(targets);
+				if (scopeErr) return fail(scopeErr);
+				return ok(
+					await runNaabu({
+						targets,
+						ports: p.ports ? String(p.ports) : undefined,
+						topPorts: p.top_ports ? String(p.top_ports) : undefined,
+						rate: p.rate ? Number(p.rate) : undefined,
+						timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 90,
+						store: this.ctx.store,
+						taskId: this.ctx.taskId,
+						persistAssets: p.persist_assets !== false,
+					}),
+				);
+			},
+		);
+	}
+
+	private katanaCrawl(): AgentTool<any> {
+		return makeTool(
+			"katana_crawl",
+			"Katana Crawl",
+			"Run ProjectDiscovery katana web/JS crawler on an authorized URL to discover endpoints and auto-persist in-scope endpoints into the Asset Graph.",
+			"parallel",
+			{
+				url: { type: "string", description: "Target base URL to crawl" },
+				depth: { type: "number", description: "Crawl depth (1-6, default 2)" },
+				js_crawl: { type: "boolean", description: "Parse JavaScript for endpoints (default true)" },
+				timeout_sec: { type: "number" },
+				persist_assets: { type: "boolean" },
+			},
+			["url"],
+			async (p) => {
+				const url = String(p.url);
+				const scopeErr = this.assertTargetsInScope([url]);
+				if (scopeErr) return fail(scopeErr);
+				return ok(
+					await runKatana({
+						url,
+						depth: p.depth ? Number(p.depth) : 2,
+						jsCrawl: p.js_crawl !== false,
+						timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 90,
+						store: this.ctx.store,
+						taskId: this.ctx.taskId,
+						persistAssets: p.persist_assets !== false,
+					}),
+				);
+			},
+		);
+	}
+
+	private dnsxResolve(): AgentTool<any> {
+		return makeTool(
+			"dnsx_resolve",
+			"DNSX Resolve",
+			"Run ProjectDiscovery dnsx to resolve A/AAAA/CNAME/MX/TXT DNS records for hosts and auto-persist resolved IPs into the Asset Graph.",
+			"parallel",
+			{
+				hosts: { type: "array", items: { type: "string" }, description: "Hostnames to resolve" },
+				timeout_sec: { type: "number" },
+				persist_assets: { type: "boolean" },
+			},
+			["hosts"],
+			async (p) => {
+				const hosts = Array.isArray(p.hosts) ? p.hosts.map(String) : [];
+				const scopeErr = this.assertTargetsInScope(hosts);
+				if (scopeErr) return fail(scopeErr);
+				return ok(
+					await runDnsx({
+						hosts,
+						timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 45,
+						store: this.ctx.store,
+						taskId: this.ctx.taskId,
+						persistAssets: p.persist_assets !== false,
+					}),
+				);
+			},
+		);
+	}
+
+	private tlsxProbe(): AgentTool<any> {
+		return makeTool(
+			"tlsx_probe",
+			"TLSX Probe",
+			"Run ProjectDiscovery tlsx to inspect TLS certificates, ciphers, and SANs, auto-persisting in-scope SAN subdomains into the Asset Graph.",
+			"parallel",
+			{
+				targets: { type: "array", items: { type: "string" }, description: "Hosts or host:port targets" },
+				timeout_sec: { type: "number" },
+				persist_assets: { type: "boolean" },
+			},
+			["targets"],
+			async (p) => {
+				const targets = Array.isArray(p.targets) ? p.targets.map(String) : [];
+				const scopeErr = this.assertTargetsInScope(targets);
+				if (scopeErr) return fail(scopeErr);
+				return ok(
+					await runTlsx({
+						targets,
+						timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 45,
+						store: this.ctx.store,
+						taskId: this.ctx.taskId,
+						persistAssets: p.persist_assets !== false,
+					}),
+				);
+			},
+		);
+	}
+
+	private asnmapLookup(): AgentTool<any> {
+		return makeTool(
+			"asnmap_lookup",
+			"ASNMap Lookup",
+			"Run ProjectDiscovery asnmap to map domains, IPs, or ASNs to CIDR blocks and organization metadata.",
+			"parallel",
+			{
+				targets: { type: "array", items: { type: "string" }, description: "Domains, IPs, or ASNs (e.g. AS15169)" },
+				timeout_sec: { type: "number" },
+				persist_assets: { type: "boolean" },
+			},
+			["targets"],
+			async (p) => {
+				const targets = Array.isArray(p.targets) ? p.targets.map(String) : [];
+				return ok(
+					await runAsnmap({
+						targets,
+						timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 45,
+						store: this.ctx.store,
+						taskId: this.ctx.taskId,
+						persistAssets: p.persist_assets !== false,
+					}),
+				);
+			},
+		);
+	}
+
+	private cdncheckClassify(): AgentTool<any> {
+		return makeTool(
+			"cdncheck_classify",
+			"CDNCheck Classify",
+			"Run ProjectDiscovery cdncheck to identify whether target IPs/hosts sit behind a CDN, WAF, or cloud provider.",
+			"parallel",
+			{
+				targets: { type: "array", items: { type: "string" }, description: "IPs or hostnames to classify" },
+				timeout_sec: { type: "number" },
+			},
+			["targets"],
+			async (p) => {
+				const targets = Array.isArray(p.targets) ? p.targets.map(String) : [];
+				return ok(
+					await runCdncheck({
+						targets,
+						timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 45,
+					}),
+				);
+			},
+		);
+	}
+
+	private urlfinderEnum(): AgentTool<any> {
+		return makeTool(
+			"urlfinder_enum",
+			"URLFinder Enum",
+			"Run ProjectDiscovery urlfinder to passively discover historical URLs/endpoints for an authorized domain and auto-persist in-scope endpoints.",
+			"parallel",
+			{
+				domain: { type: "string", description: "Target root domain" },
+				timeout_sec: { type: "number" },
+				persist_assets: { type: "boolean" },
+			},
+			["domain"],
+			async (p) => {
+				const domain = String(p.domain);
+				const scopeErr = this.assertTargetsInScope([domain]);
+				if (scopeErr) return fail(scopeErr);
+				return ok(
+					await runUrlfinder({
+						domain,
+						timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 60,
+						store: this.ctx.store,
+						taskId: this.ctx.taskId,
+						persistAssets: p.persist_assets !== false,
+					}),
+				);
+			},
+		);
+	}
+
 	private loadSkillTool(): AgentTool<any> {
 		return makeTool(
 			"load_skill",
@@ -1424,8 +2084,8 @@ export class TenguToolSet {
 			{ id: { type: "string", description: "Skill ID (e.g. api-security-testing, web-attack-methods, src-hunting)" } },
 			[],
 			(p) => {
-				if (!p.id) return ok(formatSkillIndex());
-				const skill = findSkill(String(p.id));
+				if (!p.id) return ok(formatSkillIndex(this.ctx.customSkillsDir));
+				const skill = findSkill(String(p.id), this.ctx.customSkillsDir);
 				return skill ? ok(renderSkillPlaybook(skill)) : fail(`Skill "${p.id}" not found. Call load_skill with no arguments to list all skills.`);
 			},
 		);
@@ -1456,6 +2116,10 @@ export class TenguToolSet {
 			this.searchAllWorkerTraces(),
 			this.listAssets(),
 			this.listUntestedAssets(),
+			this.insertAssets(),
+			this.addTaskScope(),
+			this.configureTaskTool(),
+			this.listInterceptRulesTool(),
 			this.listCompanies(),
 			this.listArtifacts(),
 			this.evidenceCheck(),
@@ -1463,6 +2127,7 @@ export class TenguToolSet {
 			this.getVuln(),
 			this.searchRecentCritical(),
 			this.loadSkillTool(),
+			...(this.ctx.extraTools ?? []),
 		];
 	}
 
@@ -1502,9 +2167,19 @@ export class TenguToolSet {
 			this.searchRecentCritical(),
 			this.getPoc(),
 			this.scanWithNuclei(),
+			this.subfinderEnum(),
+			this.httpxProbe(),
+			this.naabuScan(),
+			this.katanaCrawl(),
+			this.dnsxResolve(),
+			this.tlsxProbe(),
+			this.asnmapLookup(),
+			this.cdncheckClassify(),
+			this.urlfinderEnum(),
 			this.netContext(),
 			this.bashTool(),
 			this.loadSkillTool(),
+			...(this.ctx.extraTools ?? []),
 		];
 	}
 
@@ -1539,6 +2214,7 @@ export class TenguToolSet {
 			this.configureInterceptRuleTool(),
 			this.startEngagementTool(),
 			this.pauseEngagementTool(),
+			this.resumeEngagementTool(),
 			this.stopEngagementTool(),
 			this.generateReportTool(),
 		]) {

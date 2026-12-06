@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 export interface LiveAgentStatus {
@@ -30,7 +30,9 @@ export interface LiveTaskStatusSnapshot {
 export function writeLiveStatusSnapshot(filePath: string, snapshot: LiveTaskStatusSnapshot): void {
 	try {
 		mkdirSync(dirname(filePath), { recursive: true });
-		writeFileSync(filePath, JSON.stringify(snapshot, null, 2), "utf8");
+		const tmpPath = `${filePath}.${process.pid}.tmp`;
+		writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), "utf8");
+		renameSync(tmpPath, filePath);
 	} catch {
 		// Best-effort status file
 	}

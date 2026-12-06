@@ -32,14 +32,12 @@ test("Property P8: TenguCockpitApp.render(cols) honors exact viewport rows and v
 	const store = new SqliteTenguStore(":memory:");
 	const intercept = new InterceptEngine({ store });
 	const tmp = createTempDir("tengu-prop-tui-");
-	const sessionMgr = new TenguSessionManager(tmp.dir);
 	try {
 		let currentRows = 30;
 		const app = new TenguCockpitApp({
 			store,
 			intercept,
-			sessionManager: sessionMgr,
-			requestRender: () => {},
+			tenguHome: tmp.dir,
 			getRows: () => currentRows,
 		});
 		assertProperty(
@@ -81,14 +79,14 @@ test("Property P10: TenguSessionManager JSONL append/load round-trips arbitrary 
 			(turns, i) => {
 				const sess = mgr.createSession({ title: `prop-${i}`, taskId: null });
 				for (const t of turns) {
-					mgr.appendMessage(sess.header.id, { role: t.role, content: t.text });
+					mgr.appendMessage(sess.header.id, { role: t.role, content: [{ type: "text", text: t.text }] });
 				}
 				const loaded = mgr.loadSession(sess.header.id);
 				assert.ok(loaded);
 				assert.equal(loaded.messages.length, turns.length);
 				for (let j = 0; j < turns.length; j++) {
 					assert.equal(loaded.messages[j]!.message.role, turns[j]!.role);
-					assert.equal(loaded.messages[j]!.message.content, turns[j]!.text);
+					assert.equal(loaded.messages[j]!.message.content[0]?.text, turns[j]!.text);
 				}
 			},
 			{ runs: 60 },

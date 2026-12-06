@@ -36,16 +36,17 @@ function parseArgs(argv: string[]) {
 			}
 		}
 	}
- 	return {
- 		mode: (opts.mode === "podman" ? "podman" : "vagrant") as "vagrant" | "podman",
- 		env: (opts.env === "kali" ? "kali" : "host") as "host" | "kali",
- 		rounds: Number(opts.rounds ?? "3"),
- 		maxWorkers: Number(opts["max-workers"] ?? "2"),
- 		maxTurns: Number(opts["max-turns"] ?? "12"),
- 		outDir: opts.out ? resolve(opts.out) : join(tmpdir(), `tengu-live-e2e-${Date.now()}`),
- 		provider: opts.provider,
- 		model: opts.model,
- 	};
+	const isDeep = opts.profile === "deep";
+	return {
+		mode: (opts.mode === "podman" ? "podman" : "vagrant") as "vagrant" | "podman",
+		env: (opts.env === "kali" ? "kali" : "host") as "host" | "kali",
+		rounds: Number(opts.rounds ?? (isDeep ? "5" : "4")),
+		maxWorkers: Number(opts["max-workers"] ?? "2"),
+		maxTurns: Number(opts["max-turns"] ?? (isDeep ? "24" : "20")),
+		outDir: opts.out ? resolve(opts.out) : join(tmpdir(), `tengu-live-e2e-${Date.now()}`),
+		provider: opts.provider,
+		model: opts.model,
+	};
 }
 
 function sq(s: string): string {
@@ -317,8 +318,9 @@ async function main() {
 		console.error(`[e2e] Target live at ${lab.targetUrl}`);
 
 		const prompt = [
-			`Perform an authorized autonomous web & API security assessment against ${lab.targetUrl} (strictly scoped to ${lab.targetHost}).`,
-			`Discover endpoints, APIs, client-side JS routes, authentication mechanisms, and common web vulnerabilities (SQLi, XSS, IDOR, auth bypass, info disclosure, misconfiguration).`,
+			`Perform an authorized active web & API security assessment against the isolated local lab at ${lab.targetUrl} (strictly scoped to ${lab.targetHost}).`,
+			`Active testing — including registering test accounts, testing login/authentication bypasses, probing query/body parameters for SQLi/XSS, and verifying cross-account IDOR/BOLA — is explicitly authorized against this isolated lab.`,
+			`Discover endpoints, APIs, client-side JS routes, authentication mechanisms, and high-impact vulnerabilities (SQLi, auth bypass, IDOR/BOLA, XSS, sensitive file exposure, privilege escalation).`,
 			`Insert discovered endpoints into the Asset Graph, verify findings with concrete HTTP evidence, and record each verified vulnerability with report_finding.`,
 		].join(" ");
 

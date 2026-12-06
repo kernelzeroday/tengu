@@ -22,13 +22,13 @@ test("Negative: TenguSessionManager survives corrupt/truncated JSONL files and m
 
 		// Create a valid session then append a corrupt truncated line
 		const sess = mgr.createSession({ title: "corrupt-test", taskId: null });
-		mgr.appendMessage(sess.header.id, { role: "user", content: "valid line" });
+		mgr.appendMessage(sess.header.id, { role: "user", content: [{ type: "text", text: "valid line" }] });
 		writeFileSync(sess.filePath, '{"type":"corrupt_partial_json', { flag: "a" });
 
 		const loaded = mgr.loadSession(sess.header.id);
 		assert.ok(loaded, "Session with trailing truncated JSONL line should still load valid lines");
 		assert.equal(loaded.messages.length, 1);
-		assert.equal(loaded.messages[0]!.message.content, "valid line");
+		assert.equal(loaded.messages[0]!.message.content[0]?.text, "valid line");
 
 		// 0-byte garbage file in sessions dir should not crash listSessions()
 		writeFileSync(join(tmp.dir, "sessions", "empty.jsonl"), "");
@@ -45,7 +45,7 @@ test("Negative: loadPiModelConfig degrades gracefully on malformed or missing co
 	const tmp = createTempDir("tengu-pi-neg-");
 	try {
 		// Missing dir -> empty/default config without throwing
-		const missing = loadPiModelConfig({ piAgentDir: join(tmp.dir, "no-such-dir") });
+		const missing = loadPiModelConfig({ agentDir: join(tmp.dir, "no-such-dir") });
 		assert.ok(missing);
 		assert.ok(Array.isArray(missing.available));
 
@@ -54,7 +54,7 @@ test("Negative: loadPiModelConfig degrades gracefully on malformed or missing co
 		mkdirSync(agentDir, { recursive: true });
 		writeFileSync(join(agentDir, "settings.json"), "{bad json");
 		writeFileSync(join(agentDir, "models.json"), "<<<not json>>>");
-		const corrupt = loadPiModelConfig({ piAgentDir: agentDir });
+		const corrupt = loadPiModelConfig({ agentDir });
 		assert.ok(corrupt);
 		assert.ok(Array.isArray(corrupt.available));
 	} finally {
@@ -171,14 +171,12 @@ test("Negative: TUI survives extreme tiny terminals (24x8, 40x12) and hostile AN
 	const store = new SqliteTenguStore(":memory:");
 	const intercept = new InterceptEngine({ store });
 	const tmp = createTempDir("tengu-tiny-neg-");
-	const sessionMgr = new TenguSessionManager(tmp.dir);
 	try {
 		let rows = 8;
 		const app = new TenguCockpitApp({
 			store,
 			intercept,
-			sessionManager: sessionMgr,
-			requestRender: () => {},
+			tenguHome: tmp.dir,
 			getRows: () => rows,
 		});
 

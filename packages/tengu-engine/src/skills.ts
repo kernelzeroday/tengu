@@ -226,7 +226,45 @@ export function findSkill(idOrName: string, customDir?: string): TenguSkill | nu
 	return loadSkills(customDir).find((s) => s.id.toLowerCase() === q || s.name.toLowerCase() === q) ?? null;
 }
 
+const SKILL_CHECKLISTS: Record<string, string[]> = {
+	"api-security-testing": [
+		"Enumerate API specs (`/openapi.json`, `/swagger.json`, `/graphql`, `/api-docs`) via `api_contract` and `http_probe`.",
+		"Test BOLA/IDOR by comparing object access across two distinct sessions (`session_login`, `auth_request`, `diff_responses`).",
+		"Test BFLA by invoking admin/privileged endpoints with low-privilege or unauthenticated tokens.",
+		"Test mass assignment (extra role/privilege fields in PUT/PATCH/POST) and excessive data exposure in JSON responses.",
+		"Check rate limiting, pagination bounds, and GraphQL introspection / batching / alias depth limits.",
+	],
+	"web-attack-methods": [
+		"Audit client-side JS bundles (`js_audit`) for hidden endpoints, internal API paths, and embedded keys.",
+		"Test authentication & session handling (JWT `alg:none`/weak secret/kid, cookie flags, password reset & MFA flows).",
+		"Probe injection surfaces (SQLi, NoSQLi, SSTI, command injection, path traversal) with minimal non-destructive proofs.",
+		"Verify SSRF on URL-fetch/webhook/import parameters using `listener_start` for OOB callback verification.",
+		"Check for exposed backups, `.git`, `.env`, debug consoles, and directory listings.",
+	],
+	"auth-and-session-testing": [
+		"Inspect login, refresh, logout, and password-reset flows for token reuse, weak entropy, or missing invalidation.",
+		"Check JWT validation: signature verification, algorithm confusion, `iss`/`aud`/`exp` checks, and claim tampering.",
+		"Verify OAuth/OIDC redirect_uri validation, state/PKCE enforcement, and scope elevation.",
+		"Test session fixation, concurrent session handling, and privilege retention after role downgrade.",
+	],
+	"business-logic-testing": [
+		"Map multi-step workflows (checkout, approval, quota, transfer) and test step-skipping or state replay.",
+		"Test negative/zero/boundary quantities, currency rounding, and coupon/voucher reuse.",
+		"Test race conditions (TOCTOU) on balance, voucher, or single-use token endpoints with parallel requests.",
+	],
+	"cloud-security": [
+		"Check for exposed cloud storage buckets, misconfigured IAM policies, and public snapshots/registries.",
+		"Verify SSRF paths against cloud metadata endpoints (IMDSv1 vs IMDSv2) without exfiltrating production secrets.",
+		"Inspect CI/CD artifacts, environment leaks, and container registry exposure.",
+	],
+};
+
 export function renderSkillPlaybook(skill: TenguSkill): string {
+	const checklist = SKILL_CHECKLISTS[skill.id] ?? [
+		"Enumerate all in-scope targets and anchor discoveries with `insert_assets`.",
+		"Identify high-impact attack surfaces relevant to this skill class and verify with minimal non-destructive proof.",
+		"Compare authenticated vs unauthenticated / cross-role responses using `diff_responses` where applicable.",
+	];
 	return [
 		`# Skill Playbook: ${skill.name} (\`${skill.id}\`)`,
 		`**Tags:** ${skill.tags.join(", ")}`,
@@ -236,6 +274,9 @@ export function renderSkillPlaybook(skill: TenguSkill): string {
 		"",
 		"## Methodology & Tool Sequence",
 		skill.guidance,
+		"",
+		"## Structured Verification Checklist",
+		...checklist.map((item, i) => `${i + 1}. ${item}`),
 		"",
 		"## Verification & Evidence Standards",
 		"- Anchor every newly discovered host/port/endpoint with `insert_assets`.",

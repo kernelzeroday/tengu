@@ -67,10 +67,10 @@ This implementation plan covers defensive and operator workflows. Autonomous off
 | Company & Task Scope Guard (Domain, Wildcard, IP, CIDR, Regex, Exclusions) | `db/company_scope.go`, `db/task_scope_guard.go` | **Done** | Enforced inside `InterceptEngine` prior to every tool call |
 | Exploration Graph (Begin, Goals, Intents, Facts, Findings, Hints, Lineage) | `db/exploration.go` | **Done** | `derives`, `yields`, `proves`, `blocks`, `requires`, `anchors` |
 | DNS Auto-Enrichment (`domain`/`subdomain` → `ip` + `resolves_to`) | `enrich/enrich.go` | **Done** | `packages/tengu-ops/src/enrich.ts` (hooked in `insert_assets`) |
-| HTTP Auto-Probe Enrichment on New Sites | `enrich/enrich.go` | **Planned** | Phase 1 |
+| HTTP Auto-Probe Enrichment on New Sites | `enrich/enrich.go` | **Done** | `packages/tengu-ops/src/enrich.ts` (`AssetEnricher` `httpProbe` option → `site` assets + `serves_http` edges) |
 | ScopeSentry Asset Sync (`RuoJi6-ARTEX`) | `server/sync_scopesentry.go` | **Done** | `packages/tengu-ops/src/scopesentry.ts` + `tengu sync scopesentry` |
-| Cross-Task Read-Only Inheritance (`inherited=true`) | `db/exploration_sources.go` | **Planned** | Phase 2 |
-| Task Archive Export / Restore Bundles | `server/task_archives.go` | **Planned** | Phase 3 |
+| Cross-Task Read-Only Inheritance (`inherited=true`) | `db/exploration_sources.go` | **Done** | Multi-level ancestor traversal (`getAncestorTaskIds`) for facts & findings in `sqlite-store.ts` |
+| Task Archive Export / Restore Bundles | `server/task_archives.go` | **Done** | `packages/tengu-ops/src/archive.ts` (SHA-256 validated, transactional restore incl. exploration graph) + `tengu archive` |
 
 ### Multi-Agent Engine & 60+ Native Pi Tools
 | Feature | ARTEX Base | Tengu Status | Notes / Location |
@@ -82,9 +82,9 @@ This implementation plan covers defensive and operator workflows. Autonomous off
 | Conversational Config & Control Tools (`configure_task`, `configure_intercept_rule`, `start_engagement`, etc.) | Web UI forms | **Done** | 9 additional tools so engagements are configured via natural chat |
 | Context Compaction (`transformContext`) | `agent/compaction.go` | **Done** | `packages/tengu-engine/src/compaction.ts` |
 | Coverage & Depth Nudges | `server/coverage_nudge.go`, `depth_nudge.go` | **Done** | Injected into Planner rounds when untested assets / unverified findings exist |
-| Cold Graph Archiving & Pacing / Low-Novelty Loop Detection | `agent/coldgraph.go`, `idlestop.go`, `pacing.go` | **Planned** | Phase 2 |
-| Host-Tool Auto-Discovery (`nmap`, `nuclei`, `ffuf`, `trivy`, etc.) | `hosttools/hosttools.go` | **Done** | `packages/tengu-ops/src/hosttools.ts` (30+ binaries injected into prompts) |
-| External MCP Server Integration (`fofa`, Playwright MCP, etc.) | `mcphttp/`, `mcp-servers/` | **Planned** | Phase 1 (wire forked `@earendil-works/pi-mcp` into `TenguToolSet`) |
+| Cold Graph Archiving & Pacing / Low-Novelty Loop Detection | `agent/coldgraph.go`, `idlestop.go`, `pacing.go` | **Done** | Low-novelty round pacing, repeated-tool loop steering, and idle-stop in `orchestrator.ts` |
+| Host-Tool Auto-Discovery (`nmap`, `nuclei`, `ffuf`, `trivy`, etc.) | `hosttools/hosttools.go` | **Done** | `packages/tengu-ops/src/hosttools.ts` (30+ binaries cached & injected into prompts) |
+| External MCP Server Integration (`fofa`, Playwright MCP, etc.) | `mcphttp/`, `mcp-servers/` | **Done** | `McpToolBridge` (`packages/tengu-engine/src/mcp-bridge.ts`) using `@earendil-works/pi-mcp`, wired into `TenguToolSet` |
 | Remote Host Execution Daemon (`hostd`) | `hostd/` | **Planned** | Phase 3 |
 
 ### Safety & Three-Layer Intercept
@@ -105,10 +105,10 @@ This implementation plan covers defensive and operator workflows. Autonomous off
 | Background Jobs & PoC Script Workspace | `agent/tools_jobs.go`, `tools_script.go` | **Done** | `packages/tengu-ops/src/jobs.ts` |
 | HTTP Recording Proxy + HAR 1.2 Export | `traffic/traffic.go`, `archive.go` | **Partial** | `traffic-proxy.ts` built; auto-injecting `HTTP_PROXY` + TLS MITM CA planned (Phase 1) |
 | Vuln Intel (Local Cache + CISA KEV + NVD + GHSA + Nuclei) | `vulnintel/` | **Done** | `packages/tengu-ops/src/vuln-intel.ts` + `tengu vuln sync-kev/sync-nvd/sync-ghsa` |
-| 23 Built-in Security Skills + `load_skill` Dynamic Injection | `skills/*` (23 skills + reference playbooks) | **Partial** | All 23 skills + `load_skill` wired; expanding deep per-vuln reference playbooks & helper scripts in Phase 1 |
-| Multi-Channel Notifications (Webhook, Telegram, DingTalk, Feishu, WeCom) | `notify/` | **Done** | `packages/tengu-ops/src/notify.ts` (severity-filtered + secret-masked) |
+| 23 Built-in Security Skills + `load_skill` Dynamic Injection | `skills/*` (23 skills + reference playbooks) | **Done** | 23 skills with structured verification checklists + custom `SKILL.md` dir support (`packages/tengu-engine/src/skills.ts`) |
+| Multi-Channel Notifications (Webhook, Telegram, DingTalk, Feishu, WeCom, Email) | `notify/` | **Done** | `packages/tengu-ops/src/notify.ts` (severity-filtered, secret-masked, redacted preview, SSRF/metadata validation) |
 | Reports: Markdown, JSON, SARIF 2.1.0, HTML | `report/` | **Done** | `packages/tengu-ops/src/report.ts` + rendered TUI preview (`Ctrl+R`) |
-| Reports: DOCX Export | `report/docx*.go` | **Planned** | Phase 3 |
+| Reports: DOCX Export | `report/docx*.go` | **Done** | Zero-dep OOXML `.docx` (`packages/tengu-ops/src/docx.ts`) + single-finding DOCX + TUI binary save + RPC |
 | Outbound Proxy Pool & Health Probes | `proxyprobe/`, `server/proxypool_*.go` | **Planned** | Phase 3 |
 | Cron Scheduler & Webhook Triggers | `server/scheduler.go`, `triggers.go` | **Planned** | Phase 3 |
 
@@ -121,8 +121,8 @@ This implementation plan covers defensive and operator workflows. Autonomous off
 | Message Queuing While Streaming (`Enter` queues, `↑` pops to edit) | `sparkle` | **Done** | Auto-drains after current turn finishes |
 | Slash-Command `Tab` Completion & Cross-Session Prompt History | `sparkle` / `sd-tui` | **Done** | `~/.tengu/history.json` |
 | Trackpad/Mouse Wheel Focus-Follows-Mouse + Clickable Pills + `┃` Scrollbars | `seance` / `sparkle` | **Done** | `TuiAltScreen` `setLayoutRoot` + `handleMouse` |
-| Multi-Line Composer (`Shift+Enter` / `Ctrl+J`) & `/attach` File Context | `sparkle` | **Planned** | Phase 1 |
-| Native `tengu` Session Provider in `seance` | `seance` | **Planned** | Phase 1 |
+| Multi-Line Composer (`Shift+Enter` / `Ctrl+J`) & `/attach` File Context | `sparkle` | **Done** | Multiline composer with visible line preview, `/attach <path>`, and `/compact` in `packages/tengu-cli/src/tui.ts` |
+| Native `tengu` Session Provider in `seance` | `seance` | **Done** | `Agent::Tengu` read-only JSONL provider in `seance` |
 | Text Selection / Click-to-Copy & Inline Finding Cards in Chat | `sparkle` / `seance` | **Planned** | Phase 2 |
 
 ---

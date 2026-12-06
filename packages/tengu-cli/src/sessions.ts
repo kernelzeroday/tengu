@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface SessionHeaderEntry {
@@ -103,7 +103,9 @@ export class TenguSessionManager {
 		if (!loaded) return;
 		const updated: SessionHeaderEntry = { ...loaded.header, ...patch };
 		const lines = [JSON.stringify(updated), ...loaded.messages.map((m) => JSON.stringify(m))];
-		writeFileSync(loaded.filePath, `${lines.join("\n")}\n`, "utf8");
+		const tmpPath = `${loaded.filePath}.${process.pid}.tmp`;
+		writeFileSync(tmpPath, `${lines.join("\n")}\n`, "utf8");
+		renameSync(tmpPath, loaded.filePath);
 	}
 
 	loadSession(sessionId: string): LoadedSession | null {
@@ -118,7 +120,19 @@ export class TenguSessionManager {
 			try {
 				const parsed = JSON.parse(line) as SessionHeaderEntry | SessionMessageEntry;
 				if (parsed.type === "session" && !header) header = parsed;
-				else if (parsed.type === "message") messages.push(parsed);
+				else if (parsed.type === "message" && parsed.message) {
+					const rawContent = parsed.message.content as unknown;
+					const normalizedContent =
+						typeof rawContent === "string"
+							? [{ type: "text" as const, text: rawContent }]
+							: Array.isArray(rawContent)
+								? rawContent
+								: [];
+					messages.push({
+						...parsed,
+						message: { ...parsed.message, content: normalizedContent },
+					});
+				}
 			} catch {
 				// skip malformed line
 			}

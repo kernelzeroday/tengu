@@ -65,6 +65,16 @@ export function exportTaskArchive(store: TenguStore, taskId: number): PortableTa
 		artifacts.push({ meta: art, base64: buf.toString("base64") });
 	}
 
+	// Paginate all exploration nodes so large tasks are not truncated
+	const explorationNodes: ExplorationNode[] = [];
+	let before: number | undefined;
+	for (let page = 0; page < 50; page++) {
+		const res = store.listExplorationNodes({ taskId, before, limit: 100 });
+		explorationNodes.push(...res.nodes);
+		if (!res.hasMore || res.nextBefore == null) break;
+		before = res.nextBefore;
+	}
+
 	return {
 		schema: "tengu-task-archive",
 		version: 1,
@@ -72,12 +82,12 @@ export function exportTaskArchive(store: TenguStore, taskId: number): PortableTa
 		task,
 		scopeRules: store.listTaskScope(taskId),
 		constraints: store.listTaskConstraints(taskId),
-		assets: store.listAssets({ taskId, limit: 10_000 }),
-		explorationNodes: store.listExplorationNodes({ taskId, limit: 100 }).nodes,
+		assets: store.listAssets({ taskId, limit: 50_000 }),
+		explorationNodes,
 		explorationEdges: store.listExplorationEdges(taskId),
 		findings,
 		retests,
-		traffic: store.listTrafficRecords({ taskId, limit: 500 }),
+		traffic: store.listTrafficRecords({ taskId, limit: 5_000 }),
 		artifacts,
 	};
 }
@@ -151,114 +161,154 @@ export function restoreTaskArchive(
 	}
 	const archive = typeof raw === "string" ? (JSON.parse(raw) as PortableTaskArchive) : raw;
 
-	const newTask = store.createTask({
-		name: archive.task.name,
-		description: archive.task.description,
-		category: archive.task.category,
-		autopilot: archive.task.autopilot,
-		coverageEnabled: archive.task.coverageEnabled,
-		scopeWriteGuard: archive.task.scopeWriteGuard,
-		scopeInheritWrites: archive.task.scopeInheritWrites,
-		maxWorkers: archive.task.maxWorkers,
-		maxTurns: archive.task.maxTurns,
-	});
+	const runRestore = () => {
+		const newTask = store.createTask({
+			name: archive.task.name,
+			description: archive.task.description,
+			category: archive.task.category,
+			autopilot: archive.task.autopilot,
+			coverageEnabled: archive.task.coverageEnabled,
+			scopeWriteGuard: archive.task.scopeWriteGuard,
+			scopeInheritWrites: archive.task.scopeInheritWrites,
+			maxWorkers: archive.task.maxWorkers,
+			maxTurns: archive.task.maxTurns,
+		});
 
-	for (const s of archive.scopeRules ?? []) {
-		store.addTaskScope({ taskId: newTask.id, pattern: s.pattern, kind: s.kind, exclude: s.exclude, note: s.note });
-	}
-	if (archive.constraints?.length) {
-		store.setTaskConstraints(newTask.id, archive.constraints.map((c) => c.text));
-	}
+		for (const s of archive.scopeRules ?? []) {
+			store.addTaskScope({ taskId: newTask.id, pattern: s.pattern, kind: s.kind, exclude: s.exclude, note: s.note });
+		}
+		if (archive.constraints?.length) {
+			store.setTaskConstraints(newTask.id, archive.constraints.map((c) => c.text));
+		}
 
-	const assetIdMap = new Map<number, number>();
-	if (archive.assets.length > 0) {
-		const inserted = store.upsertAssets(
-			archive.assets.map((a) => ({
+		const assetIdMap = new Map<number, number>();
+		if (archive.assets.length > 0) {
+			const inserted = store.upsertAssets(
+				archive.assets.map((a) => ({
+					taskId: newTask.id,
+					kind: a.kind,
+					value: a.value,
+					label: a.label,
+					metadata: a.metadata,
+					source: a.source || "archive_restore",
+				})),
+			);
+			const byKey = new Map<string, AssetNode>();
+			for (const ins of inserted) {
+				byKey.set(ins.normalizedKey, ins);
+			}
+			for (let idx = 0; idx < archive.assets.length; idx++) {
+				const oldA = archive.assets[idx]!;
+				const match = (oldA.normalizedKey ? byKey.get(oldA.normalizedKey) : undefined) ?? inserted[idx];
+				if (match) assetIdMap.set(oldA.id, match.id);
+			}
+		}
+
+		// Restore exploration nodes & edges (preserving graph structure)
+		const nodeIdMap = new Map<number, number>();
+		const existingBegin = store.listExplorationNodes({ taskId: newTask.id, kind: "begin", limit: 1 }).nodes[0];
+		for (const node of [...(archive.explorationNodes ?? [])].reverse()) {
+			if (node.kind === "begin" && existingBegin) {
+				nodeIdMap.set(node.id, existingBegin.id);
+				continue;
+			}
+			const created = store.addExplorationNode({
 				taskId: newTask.id,
-				kind: a.kind,
-				value: a.value,
-				label: a.label,
-				metadata: a.metadata,
-				source: a.source || "archive_restore",
-			})),
-		);
-		archive.assets.forEach((oldA, idx) => {
-			if (inserted[idx]) assetIdMap.set(oldA.id, inserted[idx]!.id);
-		});
-	}
+				kind: node.kind,
+				state: node.state,
+				summary: node.summary,
+				payload: node.payload,
+				assetIds: (node.assetIds ?? []).map((id) => assetIdMap.get(id)).filter((x): x is number => x != null),
+				blockedReason: node.blockedReason,
+				inherited: node.inherited,
+				sourceTaskId: node.sourceTaskId,
+				workerId: node.workerId,
+			});
+			nodeIdMap.set(node.id, created.id);
+		}
+		for (const edge of archive.explorationEdges ?? []) {
+			const fromId = nodeIdMap.get(edge.fromNodeId);
+			const toId = nodeIdMap.get(edge.toNodeId);
+			if (fromId && toId) {
+				store.addExplorationEdge(newTask.id, fromId, toId, edge.relation);
+			}
+		}
 
-	const evStore = new EvidenceStore(store, evidenceDir);
-	const artifactIdMap = new Map<number, number>();
-	for (const bundle of archive.artifacts) {
-		const restored = evStore.saveBuffer({
-			taskId: newTask.id,
-			name: bundle.meta.name,
-			buffer: Buffer.from(bundle.base64, "base64"),
-			kind: bundle.meta.kind,
-			mimeType: bundle.meta.mimeType,
-			description: bundle.meta.description,
-		});
-		artifactIdMap.set(bundle.meta.id, restored.id);
-	}
-
-	const findingIdMap = new Map<number, number>();
-	for (const f of archive.findings) {
-		const restored = store.addFinding({
-			taskId: newTask.id,
-			nodeId: null,
-			intentId: null,
-			title: f.title,
-			vulnClass: f.vulnClass,
-			severity: f.severity,
-			status: f.status,
-			summary: f.summary,
-			description: f.description,
-			reproduction: f.reproduction,
-			remediation: f.remediation,
-			evidence: f.evidence,
-			evidenceIds: f.evidenceIds.map((id) => artifactIdMap.get(id)).filter((x): x is number => x != null),
-			assetIds: f.assetIds.map((id) => assetIdMap.get(id)).filter((x): x is number => x != null),
-			cvss: f.cvss,
-			cwe: f.cwe,
-			fingerprint: f.fingerprint,
-		});
-		findingIdMap.set(f.id, restored.id);
-	}
-
-	for (const rt of archive.retests ?? []) {
-		const newFid = findingIdMap.get(rt.findingId);
-		if (newFid) {
-			store.addFindingRetest({
-				findingId: newFid,
+		const evStore = new EvidenceStore(store, evidenceDir);
+		const artifactIdMap = new Map<number, number>();
+		for (const bundle of archive.artifacts) {
+			const restored = evStore.saveBuffer({
 				taskId: newTask.id,
-				status: rt.status,
-				notes: rt.notes,
-				evidence: rt.evidence,
+				name: bundle.meta.name,
+				buffer: Buffer.from(bundle.base64, "base64"),
+				kind: bundle.meta.kind,
+				mimeType: bundle.meta.mimeType,
+				description: bundle.meta.description,
+			});
+			artifactIdMap.set(bundle.meta.id, restored.id);
+		}
+
+		const findingIdMap = new Map<number, number>();
+		for (const f of archive.findings) {
+			const restored = store.addFinding({
+				taskId: newTask.id,
+				nodeId: f.nodeId ? (nodeIdMap.get(f.nodeId) ?? null) : null,
+				intentId: f.intentId ? (nodeIdMap.get(f.intentId) ?? null) : null,
+				title: f.title,
+				vulnClass: f.vulnClass,
+				severity: f.severity,
+				status: f.status,
+				summary: f.summary,
+				description: f.description,
+				reproduction: f.reproduction,
+				remediation: f.remediation,
+				evidence: f.evidence,
+				evidenceIds: f.evidenceIds.map((id) => artifactIdMap.get(id)).filter((x): x is number => x != null),
+				assetIds: f.assetIds.map((id) => assetIdMap.get(id)).filter((x): x is number => x != null),
+				cvss: f.cvss,
+				cwe: f.cwe,
+				fingerprint: f.fingerprint,
+			});
+			findingIdMap.set(f.id, restored.id);
+		}
+
+		for (const rt of archive.retests ?? []) {
+			const newFid = findingIdMap.get(rt.findingId);
+			if (newFid) {
+				store.addFindingRetest({
+					findingId: newFid,
+					taskId: newTask.id,
+					status: rt.status,
+					notes: rt.notes,
+					evidence: rt.evidence,
+				});
+			}
+		}
+
+		for (const tr of archive.traffic ?? []) {
+			store.addTrafficRecord({
+				taskId: newTask.id,
+				intentId: tr.intentId ? (nodeIdMap.get(tr.intentId) ?? null) : null,
+				findingId: tr.findingId ? (findingIdMap.get(tr.findingId) ?? null) : null,
+				method: tr.method,
+				url: tr.url,
+				host: tr.host,
+				statusCode: tr.statusCode,
+				requestHeaders: tr.requestHeaders,
+				requestBody: tr.requestBody,
+				responseHeaders: tr.responseHeaders,
+				responseBody: tr.responseBody,
+				durationMs: tr.durationMs,
 			});
 		}
-	}
 
-	for (const tr of archive.traffic ?? []) {
-		store.addTrafficRecord({
-			taskId: newTask.id,
-			intentId: null,
-			findingId: tr.findingId ? (findingIdMap.get(tr.findingId) ?? null) : null,
-			method: tr.method,
-			url: tr.url,
-			host: tr.host,
-			statusCode: tr.statusCode,
-			requestHeaders: tr.requestHeaders,
-			requestBody: tr.requestBody,
-			responseHeaders: tr.responseHeaders,
-			responseBody: tr.responseBody,
-			durationMs: tr.durationMs,
-		});
-	}
-
-	return {
-		task: newTask,
-		restoredAssets: assetIdMap.size,
-		restoredFindings: findingIdMap.size,
-		restoredArtifacts: artifactIdMap.size,
+		return {
+			task: newTask,
+			restoredAssets: assetIdMap.size,
+			restoredFindings: findingIdMap.size,
+			restoredArtifacts: artifactIdMap.size,
+		};
 	};
+
+	return store.transaction ? store.transaction(runRestore) : runRestore();
 }

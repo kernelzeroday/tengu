@@ -32,12 +32,17 @@ export async function executeHttpRequest(input: {
 		redirect: input.followRedirects === false ? "manual" : "follow",
 		signal: AbortSignal.timeout(input.timeoutMs ?? 15_000),
 	});
-	const text = await res.text();
+	const rawText = await res.text();
+	const text = rawText.length > 2_000_000 ? rawText.slice(0, 2_000_000) : rawText;
 	const durationMs = Date.now() - start;
 	const respHeaders: Record<string, string> = {};
 	res.headers.forEach((v, k) => {
 		respHeaders[k] = v;
 	});
+	const setCookies = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+	if (setCookies.length > 0) {
+		respHeaders["set-cookie"] = setCookies.join("\n");
+	}
 
 	let trafficId: number | undefined;
 	if (input.store && input.taskId != null) {
@@ -101,7 +106,8 @@ export async function performSessionLogin(input: {
 	const cookies: Record<string, string> = {};
 	const setCookie = response.headers["set-cookie"];
 	if (setCookie) {
-		for (const part of setCookie.split(/,(?=[^;]+=)/)) {
+		const cookieLines = setCookie.includes("\n") ? setCookie.split("\n") : setCookie.split(/,(?=[^;]+=)/);
+		for (const part of cookieLines) {
 			const [pair] = part.trim().split(";");
 			const eq = pair.indexOf("=");
 			if (eq > 0) {
@@ -247,35 +253,42 @@ export interface ProbeResult {
 	error?: string;
 }
 
-export async function probeHttpTargets(urls: string[], timeoutMs = 8000): Promise<ProbeResult[]> {
-	const results: ProbeResult[] = [];
-	for (const raw of urls) {
-		const url = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
-		const start = Date.now();
-		try {
-			const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
-			const body = await res.text();
-			const titleMatch = body.match(/<title[^>]*>([^<]{1,200})<\/title>/i);
-			results.push({
-				url: res.url || url,
-				reachable: true,
-				status: res.status,
-				title: titleMatch ? titleMatch[1].trim() : undefined,
-				server: res.headers.get("server") ?? undefined,
-				poweredBy: res.headers.get("x-powered-by") ?? undefined,
-				contentType: res.headers.get("content-type") ?? undefined,
-				contentLength: body.length,
-				durationMs: Date.now() - start,
-			});
-		} catch (err) {
-			results.push({
-				url,
-				reachable: false,
-				durationMs: Date.now() - start,
-				error: err instanceof Error ? err.message : String(err),
-			});
+export async function probeHttpTargets(urls: string[], timeoutMs = 8000, concurrency = 6): Promise<ProbeResult[]> {
+	const results: ProbeResult[] = new Array(urls.length);
+	let cursor = 0;
+	const worker = async () => {
+		while (cursor < urls.length) {
+			const idx = cursor++;
+			const raw = urls[idx];
+			const url = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
+			const start = Date.now();
+			try {
+				const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
+				const body = (await res.text()).slice(0, 512_000);
+				const titleMatch = body.match(/<title[^>]*>([^<]{1,200})<\/title>/i);
+				results[idx] = {
+					url: res.url || url,
+					reachable: true,
+					status: res.status,
+					title: titleMatch ? titleMatch[1].trim() : undefined,
+					server: res.headers.get("server") ?? undefined,
+					poweredBy: res.headers.get("x-powered-by") ?? undefined,
+					contentType: res.headers.get("content-type") ?? undefined,
+					contentLength: body.length,
+					durationMs: Date.now() - start,
+				};
+			} catch (err) {
+				results[idx] = {
+					url,
+					reachable: false,
+					durationMs: Date.now() - start,
+					error: err instanceof Error ? err.message : String(err),
+				};
+			}
 		}
-	}
+	};
+	const workers = Array.from({ length: Math.min(Math.max(concurrency, 1), Math.max(urls.length, 1)) }, () => worker());
+	await Promise.all(workers);
 	return results;
 }
 
@@ -285,11 +298,34 @@ export interface JsAuditFinding {
 	sinks: Array<{ sink: string; snippet: string }>;
 }
 
+const JS_STATIC_NOISE_RE = /\.(?:png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|css|map|mp[34]|wav|pdf)(?:[?#]|$)/i;
+const JS_EXTERNAL_XMLNS_RE = /^https?:\/\/(?:www\.w3\.org|schemas\.|xmlns\.|angular\.io|reactjs\.org|github\.com\/angular)/i;
+
 export function auditJavaScriptSource(code: string): JsAuditFinding {
 	const endpointSet = new Set<string>();
-	const endpointRe = /["'`]((?:\/api\/|\/v\d+\/|\/graphql|\/auth\/|\/admin\/|https?:\/\/)[a-zA-Z0-9_./:?&=%-]{2,160})["'`]/g;
+	const addEndpoint = (raw: string) => {
+		const ep = raw.trim();
+		if (ep.length < 2 || ep.length > 160) return;
+		if (JS_STATIC_NOISE_RE.test(ep) || JS_EXTERNAL_XMLNS_RE.test(ep)) return;
+		if (ep.includes("node_modules") || ep.includes("webpack")) return;
+		endpointSet.add(ep);
+	};
+
+	// Match leading-slash & relative API/REST/GraphQL/Auth/Admin/Upload/Docs paths + full URLs
+	const endpointRe =
+		/["'`]((?:\/?(?:api|rest|v\d+|graphql|auth|oauth|admin|ftp|metrics|swagger|openapi|api-docs|upload|file-upload|profile|redirect|b2b|snippets|encryptionkeys)\/[a-zA-Z0-9_./:?&=%-]{1,140}|\/(?:graphql|metrics|ftp|swagger|api-docs|file-upload|redirect|profile|administration|score-board)|https?:\/\/[a-zA-Z0-9_./:?&=%-]{4,160}))["'`]/gi;
 	for (const m of code.matchAll(endpointRe)) {
-		endpointSet.add(m[1]);
+		const val = m[1]!;
+		addEndpoint(/^(?:https?:\/\/|\/)/i.test(val) ? val : `/${val}`);
+	}
+
+	// Also extract SPA router path definitions (e.g. path:"administration", path:'accounting')
+	const spaRouteRe = /\bpath\s*:\s*["']([a-zA-Z0-9/_:-]{2,64})["']/g;
+	for (const m of code.matchAll(spaRouteRe)) {
+		const route = m[1]!;
+		if (!route.includes("*") && !route.startsWith("http")) {
+			addEndpoint(route.startsWith("/") ? route : `/#/${route}`);
+		}
 	}
 
 	const secretPatterns: Array<{ kind: string; re: RegExp }> = [

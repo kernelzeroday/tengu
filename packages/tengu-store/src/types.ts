@@ -350,11 +350,13 @@ export interface GraphOverview {
 	recentFacts: ExplorationNode[];
 	findings: Finding[];
 	hints: ExplorationNode[];
+	authProfiles?: Array<{ id: number; name: string; role: string; authType: TaskAuthProfile["authType"] }>;
 	coverage: AssetCoverageSummary | null;
 }
 
 export interface TenguStore {
 	close(): void;
+	transaction?<T>(fn: () => T): T;
 
 	// Companies & Scope
 	createCompany(name: string, description?: string): Company;
@@ -460,6 +462,19 @@ export interface TenguStore {
 	getFinding(id: number): Finding | null;
 	listFindings(taskId?: number): Finding[];
 	updateFindingStatus(id: number, status: FindingStatus): Finding | null;
+	linkArtifactToFinding?(findingId: number, artifactId: number): Finding | null;
+	upgradeFindingSeverity?(findingId: number, severity: Severity): Finding | null;
+	mergeFindingUpdate?(
+		findingId: number,
+		patch: {
+			severity?: Severity;
+			title?: string;
+			summary?: string;
+			evidenceIds?: number[];
+			assetIds?: number[];
+			additionalEvidence?: string;
+		},
+	): Finding | null;
 	findByFingerprint(fingerprint: string): Finding | null;
 	addFindingRetest(retest: Omit<FindingRetest, "id" | "createdAt">): FindingRetest;
 	listFindingRetests(findingId: number): FindingRetest[];

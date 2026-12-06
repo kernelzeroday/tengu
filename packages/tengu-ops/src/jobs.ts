@@ -20,12 +20,24 @@ interface ActiveJob {
 }
 
 const MAX_OUTPUT_BYTES = 256 * 1024;
+const MAX_RETAINED_JOBS = 100;
 
 export class JobManager {
 	private readonly jobs = new Map<string, ActiveJob>();
 	private seq = 0;
 
+	private evictFinished(): void {
+		if (this.jobs.size <= MAX_RETAINED_JOBS) return;
+		for (const [id, j] of this.jobs) {
+			if (this.jobs.size <= MAX_RETAINED_JOBS) break;
+			if (j.info.status !== "running") {
+				this.jobs.delete(id);
+			}
+		}
+	}
+
 	start(command: string, cwd: string): JobInfo {
+		this.evictFinished();
 		const id = `job-${++this.seq}`;
 		const child = spawn("bash", ["-lc", command], {
 			cwd,
@@ -42,8 +54,8 @@ export class JobManager {
 			endedAt: null,
 		};
 		const job: ActiveJob = { info, child, output: [], outputBytes: 0 };
-		const append = (chunk: Buffer) => {
-			const s = chunk.toString("utf8");
+		const append = (chunk: Buffer | string) => {
+			const s = typeof chunk === "string" ? chunk : chunk.toString("utf8");
 			job.output.push(s);
 			job.outputBytes += s.length;
 			while (job.outputBytes > MAX_OUTPUT_BYTES && job.output.length > 1) {
@@ -53,6 +65,14 @@ export class JobManager {
 		};
 		child.stdout?.on("data", append);
 		child.stderr?.on("data", append);
+		child.on("error", (err) => {
+			append(`\n[spawn error] ${err.message}\n`);
+			if (job.info.status === "running") {
+				job.info.status = "exited";
+			}
+			job.info.exitCode = -1;
+			job.info.endedAt = new Date().toISOString();
+		});
 		child.on("close", (code) => {
 			if (job.info.status === "running") {
 				job.info.status = "exited";
@@ -87,11 +107,25 @@ export class JobManager {
 		if (!j) return false;
 		if (j.info.status === "running") {
 			j.info.status = "killed";
+			const pid = j.child.pid;
 			try {
-				if (j.child.pid) process.kill(-j.child.pid, "SIGTERM");
+				if (pid) process.kill(-pid, "SIGTERM");
 			} catch {
 				j.child.kill("SIGTERM");
 			}
+			const killTimer = setTimeout(() => {
+				try {
+					if (pid) process.kill(-pid, "SIGKILL");
+				} catch {
+					try {
+						j.child.kill("SIGKILL");
+					} catch {
+						// already exited
+					}
+				}
+			}, 3_000);
+			killTimer.unref?.();
+			j.child.once("close", () => clearTimeout(killTimer));
 		}
 		return true;
 	}
@@ -111,8 +145,16 @@ export class ScriptWorkspace {
 		mkdirSync(this.rootDir, { recursive: true });
 	}
 
-	saveScript(name: string, content: string): string {
+	private sanitizeScriptName(name: string): string {
 		const safe = name.replace(/[^a-zA-Z0-9._-]/g, "_");
+		if (!safe || safe === "." || safe === "..") {
+			throw new Error(`Invalid script name: "${name}"`);
+		}
+		return safe;
+	}
+
+	saveScript(name: string, content: string): string {
+		const safe = this.sanitizeScriptName(name);
 		const fullPath = join(this.rootDir, safe);
 		writeFileSync(fullPath, content, { mode: 0o755 });
 		return fullPath;
@@ -124,9 +166,16 @@ export class ScriptWorkspace {
 		args: string[] = [],
 		timeoutMs = 30_000,
 	): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-		const safe = name.replace(/[^a-zA-Z0-9._-]/g, "_");
+		const safe = this.sanitizeScriptName(name);
 		const fullPath = join(this.rootDir, safe);
 		return new Promise((resolvePromise) => {
+			let settled = false;
+			const finish = (res: { exitCode: number; stdout: string; stderr: string }) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				resolvePromise(res);
+			};
 			const child = spawn(interpreter, [fullPath, ...args], {
 				cwd: this.rootDir,
 				stdio: ["ignore", "pipe", "pipe"],
@@ -142,9 +191,11 @@ export class ScriptWorkspace {
 			child.stderr?.on("data", (d: Buffer) => {
 				if (stderr.length < 32_000) stderr += d.toString("utf8");
 			});
+			child.on("error", (err) => {
+				finish({ exitCode: -1, stdout, stderr: `${stderr}${stderr ? "\n" : ""}${err.message}` });
+			});
 			child.on("close", (code) => {
-				clearTimeout(timer);
-				resolvePromise({ exitCode: code ?? -1, stdout, stderr });
+				finish({ exitCode: code ?? -1, stdout, stderr });
 			});
 		});
 	}

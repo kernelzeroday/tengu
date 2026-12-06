@@ -153,43 +153,75 @@ export function createPiLlmJudge(piConfig: PiModelConfig): JudgeCallback {
 			.filter(Boolean)
 			.join("\n");
 
-		const stream = await piConfig.streamFn(
-			active.model,
-			{
-				messages: [
-					{
-						role: "user",
-						content: [{ type: "text", text: prompt }],
-						timestamp: Date.now(),
-					},
-				],
-			} as unknown as Parameters<StreamFn>[1],
-			{ apiKey: active.apiKey, signal },
-		);
-
 		let raw = "";
-		for await (const ev of stream) {
-			if (ev.type === "text_delta") raw += ev.delta;
-			else if (ev.type === "done") {
-				const text = ev.message.content
-					.filter((c): c is { type: "text"; text: string } => c.type === "text")
-					.map((c) => c.text)
-					.join("");
-				if (text) raw = text;
+		try {
+			const stream = await piConfig.streamFn(
+				active.model,
+				{
+					messages: [
+						{
+							role: "user",
+							content: [{ type: "text", text: prompt }],
+							timestamp: Date.now(),
+						},
+					],
+				} as unknown as Parameters<StreamFn>[1],
+				{ apiKey: active.apiKey, signal },
+			);
+
+			for await (const ev of stream) {
+				if (ev.type === "text_delta") raw += ev.delta;
+				else if (ev.type === "done") {
+					const text = ev.message.content
+						.filter((c): c is { type: "text"; text: string } => c.type === "text")
+						.map((c) => c.text)
+						.join("");
+					if (text) raw = text;
+				}
 			}
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			return { allow: false, reason: `LLM judge stream error (fail-closed): ${msg}`, rawOutput: raw.slice(0, 1000) };
 		}
 
-		const jsonMatch = raw.match(/\{[\s\S]*\}/);
-		if (jsonMatch) {
-			try {
-				const parsed = JSON.parse(jsonMatch[0]) as { allow?: boolean; reason?: string };
-				return {
-					allow: Boolean(parsed.allow),
-					reason: String(parsed.reason ?? (parsed.allow ? "Approved by LLM judge" : "Denied by LLM judge")),
-					rawOutput: raw.slice(0, 1000),
-				};
-			} catch {
-				// fall through
+		// Extract balanced JSON object (avoid greedy match spanning multiple braces in prose)
+		const startIdx = raw.indexOf("{");
+		if (startIdx >= 0) {
+			let depth = 0;
+			let inString = false;
+			let escaped = false;
+			for (let i = startIdx; i < raw.length; i++) {
+				const ch = raw[i];
+				if (escaped) {
+					escaped = false;
+					continue;
+				}
+				if (ch === "\\" && inString) {
+					escaped = true;
+					continue;
+				}
+				if (ch === '"') {
+					inString = !inString;
+					continue;
+				}
+				if (!inString) {
+					if (ch === "{") depth++;
+					else if (ch === "}") {
+						depth--;
+						if (depth === 0) {
+							try {
+								const parsed = JSON.parse(raw.slice(startIdx, i + 1)) as { allow?: boolean; reason?: string };
+								return {
+									allow: Boolean(parsed.allow),
+									reason: String(parsed.reason ?? (parsed.allow ? "Approved by LLM judge" : "Denied by LLM judge")),
+									rawOutput: raw.slice(0, 1000),
+								};
+							} catch {
+								break;
+							}
+						}
+					}
+				}
 			}
 		}
 		return { allow: false, reason: "LLM judge returned non-JSON verdict; failing closed.", rawOutput: raw.slice(0, 1000) };

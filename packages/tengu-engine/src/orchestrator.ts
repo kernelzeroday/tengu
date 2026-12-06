@@ -13,7 +13,10 @@ import {
 	VulnIntelService,
 } from "@tengu/ops";
 import type { FindingRetest, SideQuestion, Task, TenguStore } from "@tengu/store";
+import { buildColdDigest } from "./coldgraph.ts";
 import { compactAgentMessages } from "./compaction.ts";
+import { createLlmFindingCurator } from "./finding-curator.ts";
+import { renderBacklogHygiene, renderPacingGuidance } from "./hygiene-pacing.ts";
 import { detectRefusal, LlmPool } from "./llm-pool.ts";
 import { type LiveAgentStatus, type LiveTaskStatusSnapshot, writeLiveStatusSnapshot } from "./live-status.ts";
 import { buildPlannerPrompt, buildRetesterPrompt, buildWorkerPrompt } from "./prompts.ts";
@@ -32,6 +35,7 @@ export interface TenguEngineEvent {
 		| "intercept_blocked"
 		| "finding_reported"
 		| "task_completed"
+		| "info"
 		| "error";
 	taskId: number;
 	intentId?: number;
@@ -48,6 +52,12 @@ export interface TenguOrchestratorOptions {
 	workspaceDir: string;
 	logFilePath?: string;
 	onEvent?: (event: TenguEngineEvent) => void;
+	/** Optional extra tools (e.g. MCP tools from McpToolBridge). */
+	extraTools?: AgentTool<any>[];
+	/** Optional custom skills directory containing `<id>/SKILL.md`. */
+	customSkillsDir?: string;
+	/** Enable automatic HTTP/HTTPS probing on newly inserted assets. */
+	httpAutoProbe?: boolean;
 }
 
 interface TaskRunControl {
@@ -67,11 +77,14 @@ interface TaskRunControl {
 function extractTargetFromArgs(args: unknown): string | undefined {
 	if (!args || typeof args !== "object") return undefined;
 	const rec = args as Record<string, unknown>;
-	for (const k of ["url", "login_url", "target"]) {
+	for (const k of ["url", "login_url", "target", "domain"]) {
 		if (typeof rec[k] === "string" && rec[k]) return rec[k] as string;
 	}
-	if (Array.isArray(rec.urls) && typeof rec.urls[0] === "string") {
-		return rec.urls[0];
+	for (const arrKey of ["urls", "targets", "hosts"]) {
+		const arr = rec[arrKey];
+		if (Array.isArray(arr) && typeof arr[0] === "string" && arr[0]) {
+			return arr[0];
+		}
 	}
 	return undefined;
 }
@@ -84,6 +97,9 @@ export class TenguOrchestrator {
 	private readonly workspaceDir: string;
 	public readonly logFilePath: string;
 	private readonly onEvent?: (event: TenguEngineEvent) => void;
+	private extraTools: AgentTool<any>[];
+	private readonly customSkillsDir?: string;
+	private readonly httpAutoProbe?: boolean;
 
 	public readonly evidence: EvidenceStore;
 	public readonly listeners: ListenerManager;
@@ -138,6 +154,13 @@ export class TenguOrchestrator {
 		this.jobs = new JobManager();
 		this.vulnIntel = new VulnIntelService(this.store);
 		this.notifier = new NotificationDispatcher(this.store);
+		this.extraTools = options.extraTools ?? [];
+		this.customSkillsDir = options.customSkillsDir;
+		this.httpAutoProbe = options.httpAutoProbe;
+	}
+
+	setExtraTools(tools: AgentTool<any>[]): void {
+		this.extraTools = tools;
 	}
 
 	private appendLogFile(line: string): void {
@@ -271,9 +294,22 @@ export class TenguOrchestrator {
 	}): Agent {
 		let turn = 0;
 		let steeredWrapUp = false;
+		let lastToolSig = "";
+		let repeatCount = 0;
+		const toolStartTimes = new Map<string, number>();
 		const taskRec = this.store.getTask(input.taskId);
-		const maxToolCalls = Math.max(4, taskRec?.maxTurns ?? 16);
+		const agentStartMs = Date.now();
+		const workerRunTimeoutMs = 600_000; // Pojun default: run_seconds = 600 (10 min wall-clock per intent)
+		const configuredTurns = taskRec?.maxTurns ?? 0;
+		const isPlanner = input.intentId == null && input.role.startsWith("planner-");
+		const unlimitedWorkerTurns = !isPlanner && configuredTurns === 0; // Pojun default: max_turns = 0 (unlimited)
+		const maxToolCalls = isPlanner
+			? 12
+			: unlimitedWorkerTurns
+				? Number.MAX_SAFE_INTEGER
+				: Math.max(4, configuredTurns);
 		const REPORTING_TOOLS = new Set(["report_finding", "record_fact", "save_evidence", "insert_assets"]);
+		const PLANNER_WRAPUP_TOOLS = new Set(["add_intent", "prove_goal", "goal_met"]);
 		const agent = new Agent({
 			streamFn: this.streamFn,
 			transformContext: async (msgs) => compactAgentMessages(msgs),
@@ -289,14 +325,25 @@ export class TenguOrchestrator {
 				if (!shouldContinue) {
 					return { block: true, reason: "Task stopped by operator", terminate: true };
 				}
-				if (turn >= maxToolCalls && !REPORTING_TOOLS.has(ctx.toolCall.name)) {
+				const exemptTools = isPlanner ? PLANNER_WRAPUP_TOOLS : REPORTING_TOOLS;
+				const elapsedMs = Date.now() - agentStartMs;
+				if (!isPlanner && elapsedMs >= workerRunTimeoutMs && !exemptTools.has(ctx.toolCall.name)) {
 					return {
 						block: true,
-						reason: `Worker turn budget (${maxToolCalls}) reached. Immediately call report_finding/record_fact for any verified vulnerabilities or conclude your summary now.`,
+						reason: `Worker wall-clock budget (${Math.round(workerRunTimeoutMs / 1000)}s) reached. Immediately call report_finding/record_fact for verified discoveries and conclude.`,
+						terminate: elapsedMs >= workerRunTimeoutMs + 60_000,
+					};
+				}
+				if (turn >= maxToolCalls && !exemptTools.has(ctx.toolCall.name)) {
+					return {
+						block: true,
+						reason: isPlanner
+							? `Planner inspection budget (${maxToolCalls}) reached. Immediately call add_intent or goal_met and conclude.`
+							: `Worker turn budget (${maxToolCalls}) reached. Immediately call report_finding/record_fact for any verified vulnerabilities or conclude your summary now.`,
 						terminate: turn >= maxToolCalls + 3,
 					};
 				}
-				if (turn >= maxToolCalls + 4) {
+				if (!unlimitedWorkerTurns && turn >= maxToolCalls + 4) {
 					return { block: true, reason: "Hard turn limit reached; concluding worker.", terminate: true };
 				}
 				const decision = await this.intercept.evaluate({
@@ -313,10 +360,29 @@ export class TenguOrchestrator {
 					});
 					return { block: true, reason: decision.reason };
 				}
+				toolStartTimes.set(ctx.toolCall.id ?? `${ctx.toolCall.name}:${turn}`, Date.now());
 				return undefined;
 			},
 			afterToolCall: async (ctx) => {
 				turn++;
+				const startKey = ctx.toolCall.id ?? `${ctx.toolCall.name}:${turn - 1}`;
+				const startedAt = toolStartTimes.get(startKey);
+				toolStartTimes.delete(startKey);
+				const durationMs = startedAt ? Math.max(0, Date.now() - startedAt) : 0;
+				const serializedArgs = (() => {
+					try {
+						return JSON.stringify(ctx.args ?? {});
+					} catch {
+						return String(ctx.args ?? "");
+					}
+				})();
+				const toolSig = `${ctx.toolCall.name}:${serializedArgs}`;
+				if (toolSig === lastToolSig) {
+					repeatCount++;
+				} else {
+					lastToolSig = toolSig;
+					repeatCount = 1;
+				}
 				const outText = ctx.result.content
 					.map((c) => (c.type === "text" ? c.text : "[image]"))
 					.join("\n")
@@ -334,20 +400,37 @@ export class TenguOrchestrator {
 						workerId: input.role,
 						turn,
 						toolName: ctx.toolCall.name,
-						toolArgs: maskSecrets(JSON.stringify(ctx.args ?? {})).slice(0, 4096),
+						toolArgs: maskSecrets(serializedArgs).slice(0, 4096),
 						toolOutput: maskSecrets(outText),
 						isError: ctx.isError,
-						durationMs: 0,
+						durationMs,
 					});
 				}
-				if (!steeredWrapUp && input.intentId != null && turn >= Math.max(2, maxToolCalls - 3)) {
+				if (repeatCount >= 3 && input.intentId != null) {
+					repeatCount = 0;
+					agent.steer({
+						role: "user",
+						content: [
+							{
+								type: "text",
+								text: `Anti-loop pacing notice: you repeated ${ctx.toolCall.name} with identical arguments 3 times. Pivot to a new angle, record_fact/report_finding with what you have, or conclude.`,
+							},
+						],
+						timestamp: Date.now(),
+					});
+				}
+				const nearTurnCap = !unlimitedWorkerTurns && turn >= Math.max(2, maxToolCalls - 3);
+				const nearTimeCap = !isPlanner && Date.now() - agentStartMs >= workerRunTimeoutMs * 0.85;
+				if (!steeredWrapUp && input.intentId != null && (nearTurnCap || nearTimeCap)) {
 					steeredWrapUp = true;
 					agent.steer({
 						role: "user",
 						content: [
 							{
 								type: "text",
-								text: `Turn budget notice: ${Math.max(1, maxToolCalls - turn)} exploration tool calls remaining. Immediately call report_finding for every verified vulnerability and record_fact for key discoveries, then conclude.`,
+								text: nearTimeCap
+									? `Wall-clock budget notice: ~${Math.max(15, Math.round((workerRunTimeoutMs - (Date.now() - agentStartMs)) / 1000))}s remaining for this intent. Immediately call report_finding for every verified vulnerability and record_fact for key discoveries, then conclude.`
+									: `Turn budget notice: ${Math.max(1, maxToolCalls - turn)} exploration tool calls remaining. Immediately call report_finding for every verified vulnerability and record_fact for key discoveries, then conclude.`,
 							},
 						],
 						timestamp: Date.now(),
@@ -375,7 +458,13 @@ export class TenguOrchestrator {
 			agent.subscribe((ev) => {
 				if (ev.type === "message_update") {
 					const ae = ev.assistantMessageEvent;
-					if (ae.type === "text_delta" || ae.type === "thinking_delta") {
+					if (ae.type === "prompt_progress") {
+						const p = ae.progress;
+						const pct = p.total > 0 ? Math.floor((Math.min(p.processed, p.total) * 100) / p.total) : 0;
+						status.phase = "thinking";
+						status.lastSnippet = `Prefilling ${pct}% (${p.processed}/${p.total}${p.cache > 0 ? `, ${p.cache} cached` : ""})`;
+						status.updatedAt = new Date().toISOString();
+					} else if (ae.type === "text_delta" || ae.type === "thinking_delta") {
 						const estTok = Math.max(1, Math.ceil(ae.delta.length / 4));
 						status.phase = ae.type === "thinking_delta" ? "thinking" : "streaming";
 						status.tokensGenerated += estTok;
@@ -420,6 +509,10 @@ export class TenguOrchestrator {
 		const runDir = join(this.workspaceDir, `task-${taskId}`);
 		mkdirSync(runDir, { recursive: true });
 		const scripts = new ScriptWorkspace(join(runDir, "scripts"));
+		const curatorEndpoint = this.pool.select();
+		const findingCurator = curatorEndpoint
+			? createLlmFindingCurator({ model: curatorEndpoint.model, apiKey: curatorEndpoint.apiKey })
+			: undefined;
 		return new TenguToolSet({
 			store: this.store,
 			evidence: this.evidence,
@@ -433,6 +526,34 @@ export class TenguOrchestrator {
 			runDir,
 			onKillWork: (id) => this.killWork(id),
 			onSteerWork: (id, msg) => this.steerWork(id, msg),
+			findingCurator,
+			onFindingRecorded: (finding, merged, reason) => {
+				this.emit(
+					"finding_reported",
+					taskId,
+					merged
+						? `Curator merged into Finding #${finding.id} [${finding.severity.toUpperCase()}] ${finding.title}${reason ? ` (${reason})` : ""}`
+						: `Recorded Finding #${finding.id} [${finding.severity.toUpperCase()}] ${finding.title}`,
+					{ intentId: intentId ?? undefined, data: { findingId: finding.id, merged } },
+				);
+				// Broadcast live sync to all other running sibling workers so they don't duplicate effort
+				for (const [otherIntentId, otherWorker] of this.activeWorkers.entries()) {
+					if (otherIntentId === intentId) continue;
+					otherWorker.steer({
+						role: "user",
+						content: [
+							{
+								type: "text",
+								text: `[Live Sync] A sibling worker just confirmed Finding #${finding.id} [${finding.severity.toUpperCase()}] (${finding.vulnClass}): ${finding.title}. Do NOT re-test or re-file this issue; focus on untested endpoints/classes.`,
+							},
+						],
+						timestamp: Date.now(),
+					});
+				}
+			},
+			extraTools: this.extraTools,
+			customSkillsDir: this.customSkillsDir,
+			httpAutoProbe: this.httpAutoProbe,
 			...extraCallbacks,
 		});
 	}
@@ -483,13 +604,45 @@ export class TenguOrchestrator {
 
 		const maxRounds = options?.maxRounds ?? Math.min(task.maxTurns, 12);
 		let idleRounds = 0;
+		let lowNoveltyRounds = 0;
+		let prevGraphCounts = {
+			facts: this.store.listExplorationNodes({ taskId, kind: "fact", limit: 1 }).total,
+			findings: this.store.listFindings(taskId).length,
+			assets: this.store.listAssets({ taskId }).length,
+		};
+		let activeEndpointId: string | null = null;
+		const inFlight = new Map<number, { summary: string; promise: Promise<void> }>();
+
+		const fillWorkerSlots = () => {
+			const freshTask = this.store.getTask(taskId) ?? task;
+			const maxWorkers = Math.max(1, freshTask.maxWorkers);
+			while (!ctrl.stopped && !ctrl.paused && inFlight.size < maxWorkers) {
+				const openIntents = this.store
+					.listExplorationNodes({ taskId, kind: "intent", state: "open", limit: Math.max(maxWorkers * 3, 12) })
+					.nodes.filter((n) => !inFlight.has(n.id))
+					.sort((a, b) => {
+						const pa = Number((a.payload as Record<string, unknown>)?.priority ?? 5);
+						const pb = Number((b.payload as Record<string, unknown>)?.priority ?? 5);
+						return pb - pa || a.id - b.id;
+					});
+				const next = openIntents[0];
+				if (!next) break;
+				const siblings = [...inFlight.entries()].map(([id, v]) => ({ id, summary: v.summary }));
+				const promise = this.runWorkerForIntent(freshTask, next.id, next.summary, siblings).finally(() => {
+					inFlight.delete(next.id);
+				});
+				inFlight.set(next.id, { summary: next.summary, promise });
+			}
+		};
 
 		try {
 			for (let round = 1; round <= maxRounds; round++) {
 				if (!(await this.waitIfPaused(taskId))) break;
+				const freshTask = this.store.getTask(taskId) ?? task;
 
 				const endpoint = this.pool.select();
 				if (!endpoint) throw new Error("No LLM endpoint configured in LlmPool");
+				activeEndpointId = endpoint.id;
 
 				ctrl.round = round;
 				ctrl.model = `${endpoint.model.provider}/${endpoint.model.id}`;
@@ -499,7 +652,7 @@ export class TenguOrchestrator {
 				const planner = this.createGuardedAgent({
 					taskId,
 					role: `planner-r${round}`,
-					systemPrompt: buildPlannerPrompt(task),
+					systemPrompt: buildPlannerPrompt(freshTask),
 					tools: plannerTools.plannerTools(),
 					model: endpoint.model,
 					apiKey: endpoint.apiKey,
@@ -507,21 +660,94 @@ export class TenguOrchestrator {
 				ctrl.activePlanner = planner;
 
 				const cov = this.store.getAssetCoverage(taskId);
-				const findingsNoEvidence = this.store.listFindings(taskId).filter((f) => f.evidenceIds.length === 0).length;
+				const findings = this.store.listFindings(taskId);
+				const findingsNoEvidence = findings.filter((f) => f.evidenceIds.length === 0).length;
+				const highCritCount = findings.filter((f) => f.severity === "high" || f.severity === "critical").length;
+				const authProfiles = this.store.listAuthProfiles(taskId);
 				const nudges: string[] = [];
-				if (cov.untested > 0) nudges.push(`Coverage nudge: ${cov.untested}/${cov.total} assets are still untested.`);
-				if (findingsNoEvidence > 0) nudges.push(`Depth nudge: ${findingsNoEvidence} finding(s) lack saved evidence artifacts.`);
-				await planner.prompt(
-					`Round ${round}/${maxRounds}: Inspect the dual graph with graph_overview, dispatch high-value intents if needed, or prove/complete goals.${nudges.length ? `\n${nudges.join(" ")}` : ""}`,
+				if (freshTask.coverageEnabled && cov.untested > 0) {
+					nudges.push(`Coverage nudge: ${cov.untested}/${cov.total} assets are still untested.`);
+				}
+				if (round >= 2 && authProfiles.length === 0) {
+					nudges.push(
+						"Auth/Access-Control nudge: 0 authenticated sessions recorded yet — dispatch an intent to establish test accounts (`session_login`) and verify cross-role authorization (`auth_request`, `diff_responses`).",
+					);
+				}
+				if (round >= 2 && highCritCount === 0) {
+					nudges.push(
+						"Depth nudge: 0 high/critical findings verified yet — prioritize authentication, authorization (BOLA/IDOR/privilege escalation), injection (SQL/NoSQL/template/XXE), and sensitive file/API exposure over cosmetic low/info items.",
+					);
+				}
+				if (findingsNoEvidence > 0) {
+					nudges.push(`Evidence nudge: ${findingsNoEvidence} finding(s) lack saved evidence artifacts.`);
+				}
+				if (lowNoveltyRounds >= 1) {
+					nudges.push(
+						`Pacing notice: previous ${lowNoveltyRounds} round(s) produced no new facts, findings, or assets. Pivot to untested surfaces or call goal_met if objectives are satisfied.`,
+					);
+				}
+				const ov = this.store.getGraphOverview(taskId);
+				const allFacts = this.store.listExplorationNodes({ taskId, kind: "fact", limit: 100 }).nodes;
+				const allDoneIntentNodes = this.store
+					.listExplorationNodes({ taskId, kind: "intent", limit: 100 })
+					.nodes.filter((i) => i.state !== "open" && i.state !== "running");
+				const coldDigests = buildColdDigest(allFacts, allDoneIntentNodes, 12, 8);
+				const openList = ov.intents.filter((i) => i.state === "open");
+				const runningList = ov.intents.filter((i) => i.state === "running");
+				const maxQueue = 8; // Pojun default: defaultIntentQueueLimit = 8
+				const pacingBlock = renderPacingGuidance(maxQueue, freshTask.maxWorkers, openList.length + runningList.length);
+				const hygieneBlock = renderBacklogHygiene(this.store, taskId, 15);
+				const compactOverview = JSON.stringify(
+					{
+						coverage: ov.coverage,
+						goals: ov.goals.map((g) => ({ id: g.id, state: g.state, summary: g.summary })),
+						constraints: ov.constraints,
+						authProfiles: ov.authProfiles,
+						openIntents: openList.map((i) => ({ id: i.id, summary: i.summary })),
+						runningIntents: runningList.map((i) => ({ id: i.id, summary: i.summary })),
+						recentDoneIntents: ov.intents
+							.filter((i) => i.state !== "open" && i.state !== "running")
+							.slice(0, 8)
+							.map((i) => ({ id: i.id, state: i.state, blockedReason: i.blockedReason, yields: i.yields, summary: i.summary.slice(0, 140) })),
+						findings: ov.findings.map((f) => ({ id: f.id, severity: f.severity, vulnClass: f.vulnClass, title: f.title, evidenceIds: f.evidenceIds })),
+						recentFacts: ov.recentFacts.slice(0, 12).map((f) => ({ id: f.id, summary: f.summary.slice(0, 180) })),
+						...(coldDigests ? { coldDigests } : {}),
+					},
+					null,
+					2,
 				);
-				ctrl.activePlanner = null;
-				this.recordAgentUsage(taskId, null, `planner-r${round}`, endpoint.model, planner);
+				try {
+					await planner.prompt(
+						[
+							`Round ${round}/${maxRounds}: Review the pre-fetched Graph Overview below, check the 10-class Vulnerability Coverage Matrix for gaps, dispatch non-overlapping high-impact intents via add_intent, or prove/complete goals.`,
+							nudges.length ? `\nNudges:\n- ${nudges.join("\n- ")}` : "",
+							`\n${pacingBlock}`,
+							hygieneBlock ? `\n${hygieneBlock}` : "",
+							`\n## Pre-Fetched Graph Overview\n\`\`\`json\n${compactOverview}\n\`\`\``,
+						]
+							.filter(Boolean)
+							.join("\n"),
+					);
+					if (planner.state.errorMessage && !ctrl.stopped) {
+						throw new Error(`LLM error (${endpoint.model.provider}/${endpoint.model.id}): ${planner.state.errorMessage}`);
+					}
+				} finally {
+					ctrl.activePlanner = null;
+					ctrl.agents.delete(`planner-r${round}`);
+					this.recordAgentUsage(taskId, null, `planner-r${round}`, endpoint.model, planner);
+				}
 				this.pool.markSuccess(endpoint.id);
+				activeEndpointId = null;
 
 				if (ctrl.stopped) break;
 
 				if (plannerTools.goalMet) {
+					if (inFlight.size > 0) {
+						for (const id of inFlight.keys()) this.killWork(id);
+						await Promise.allSettled([...inFlight.values()].map((v) => v.promise));
+					}
 					this.store.updateTaskStatus(taskId, "completed");
+					this.flushLiveStatus(taskId, "completed");
 					this.emit("task_completed", taskId, `Task completed: ${plannerTools.goalMetReason}`);
 					await this.notifier.dispatch({
 						type: "task_completed",
@@ -535,21 +761,53 @@ export class TenguOrchestrator {
 
 				if (!(await this.waitIfPaused(taskId))) break;
 
-				const openIntents = this.store
-					.listExplorationNodes({ taskId, kind: "intent", state: "open", limit: task.maxWorkers })
-					.nodes.reverse();
+				// Continuously saturate all worker slots from priority queue (Pojun event-driven pool)
+				fillWorkerSlots();
 
-				if (openIntents.length === 0) {
+				if (inFlight.size === 0) {
 					idleRounds++;
 					if (idleRounds >= 2) break;
 					continue;
 				}
 				idleRounds = 0;
 
-				await Promise.all(
-					openIntents.slice(0, task.maxWorkers).map((intent) => this.runWorkerForIntent(task, intent.id, intent.summary)),
-				);
+				if (round < maxRounds) {
+					// Reactive wakeup: wait for ANY worker to complete, immediately refill its slot, then wake Planner
+					await Promise.race([...inFlight.values()].map((v) => v.promise));
+					if (ctrl.stopped) break;
+					fillWorkerSlots();
+				} else {
+					// Final round: drain all in-flight workers cleanly (and pick up any remaining high-priority auto-chains once)
+					await Promise.allSettled([...inFlight.values()].map((v) => v.promise));
+					if (!ctrl.stopped) {
+						fillWorkerSlots();
+						if (inFlight.size > 0) {
+							await Promise.allSettled([...inFlight.values()].map((v) => v.promise));
+						}
+					}
+				}
 				if (ctrl.stopped) break;
+
+				// Track graph novelty for anti-loop pacing
+				const curCounts = {
+					facts: this.store.listExplorationNodes({ taskId, kind: "fact", limit: 1 }).total,
+					findings: this.store.listFindings(taskId).length,
+					assets: this.store.listAssets({ taskId }).length,
+				};
+				const gainedNovelty =
+					curCounts.facts > prevGraphCounts.facts ||
+					curCounts.findings > prevGraphCounts.findings ||
+					curCounts.assets > prevGraphCounts.assets;
+				prevGraphCounts = curCounts;
+				lowNoveltyRounds = gainedNovelty ? 0 : lowNoveltyRounds + 1;
+				if (lowNoveltyRounds >= 3) {
+					this.emit("info", taskId, `Low-novelty pacing stop after ${lowNoveltyRounds} rounds with no new facts/findings/assets.`);
+					break;
+				}
+			}
+
+			if (inFlight.size > 0) {
+				await Promise.allSettled([...inFlight.values()].map((v) => v.promise));
 			}
 
 			if (!ctrl.stopped) {
@@ -563,32 +821,51 @@ export class TenguOrchestrator {
 				return this.store.getTask(taskId)!;
 			}
 			const msg = err instanceof Error ? err.message : String(err);
+			if (activeEndpointId) this.pool.markFailure(activeEndpointId, msg);
 			this.store.updateTaskStatus(taskId, "failed");
+			this.flushLiveStatus(taskId, "failed");
 			this.emit("error", taskId, msg);
 			throw err;
 		} finally {
 			this.taskControls.delete(taskId);
-			this.jobs.stopAll();
-			await this.listeners.stopAll();
+			if (this.taskControls.size === 0) {
+				this.jobs.stopAll();
+				await this.listeners.stopAll();
+			}
 		}
 	}
 
-	private async runWorkerForIntent(task: Task, intentId: number, summary: string): Promise<void> {
+	private async runWorkerForIntent(
+		task: Task,
+		intentId: number,
+		summary: string,
+		siblingIntents: Array<{ id: number; summary: string }> = [],
+	): Promise<void> {
 		if (!(await this.waitIfPaused(task.id))) return;
 		const endpoint = this.pool.select();
 		if (!endpoint) throw new Error("No LLM endpoint available for worker");
 
 		const workerId = `worker-${intentId}`;
+		const intentNode = this.store.getExplorationNode(intentId);
+		const intentPayload = (intentNode?.payload ?? {}) as Record<string, unknown>;
 		this.store.updateExplorationNode(intentId, { state: "running", workerId });
 		this.emit("worker_started", task.id, `Worker ${workerId} claimed intent #${intentId}: ${summary}`, { intentId });
 
 		const startMs = Date.now();
 		const toolSet = this.createToolSet(task.id, intentId, workerId);
+		const existingFindings = this.store.listFindings(task.id);
+		const runDir = join(this.workspaceDir, `task-${task.id}`);
 		const worker = this.createGuardedAgent({
 			taskId: task.id,
 			intentId,
 			role: workerId,
-			systemPrompt: buildWorkerPrompt(task, intentId, summary),
+			systemPrompt: buildWorkerPrompt(task, intentId, summary, {
+				hypothesis: typeof intentPayload.hypothesis === "string" ? intentPayload.hypothesis : undefined,
+				successCriteria: typeof intentPayload.success_criteria === "string" ? intentPayload.success_criteria : undefined,
+				existingFindings,
+				siblingIntents,
+				runDir,
+			}),
 			tools: toolSet.workerTools(),
 			model: endpoint.model,
 			apiKey: endpoint.apiKey,
@@ -597,7 +874,10 @@ export class TenguOrchestrator {
 
 		try {
 			await worker.prompt(`Execute intent #${intentId}: ${summary}`);
-			this.recordAgentUsage(task.id, intentId, workerId, endpoint.model, worker);
+			const ctrlCheck = this.taskControls.get(task.id);
+			if (worker.state.errorMessage && !ctrlCheck?.stopped) {
+				throw new Error(`LLM error (${endpoint.model.provider}/${endpoint.model.id}): ${worker.state.errorMessage}`);
+			}
 			const messages = worker.state.messages;
 			const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
 			const finalText =
@@ -610,9 +890,14 @@ export class TenguOrchestrator {
 
 			const refused = detectRefusal(finalText);
 			const node = this.store.getExplorationNode(intentId);
+			const ctrl = this.taskControls.get(task.id);
+			const wasStopped = Boolean(ctrl?.stopped) || node?.state === "stopped";
+			if (!wasStopped && !refused && node?.assetIds?.length) {
+				this.store.markAssetsTested(node.assetIds, intentId);
+			}
 			this.store.updateExplorationNode(intentId, {
-				state: refused ? "blocked" : "exhausted",
-				blockedReason: refused ? "model_refusal" : "",
+				state: wasStopped ? "stopped" : refused ? "blocked" : "exhausted",
+				blockedReason: wasStopped ? (node?.blockedReason || "stopped_by_operator") : refused ? "model_refusal" : "",
 				payload: {
 					...(node?.payload ?? {}),
 					finalOutput: finalText.slice(0, 16_000),
@@ -623,11 +908,19 @@ export class TenguOrchestrator {
 			this.emit("worker_finished", task.id, `Worker ${workerId} finished intent #${intentId}`, { intentId });
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
-			this.pool.markFailure(endpoint.id, msg);
-			this.store.updateExplorationNode(intentId, { state: "blocked", blockedReason: msg });
-			this.emit("error", task.id, `Worker ${workerId} failed: ${msg}`, { intentId });
+			const ctrl = this.taskControls.get(task.id);
+			const node = this.store.getExplorationNode(intentId);
+			if (ctrl?.stopped || node?.state === "stopped") {
+				this.store.updateExplorationNode(intentId, { state: "stopped", blockedReason: node?.blockedReason || "stopped_by_operator" });
+			} else {
+				this.pool.markFailure(endpoint.id, msg);
+				this.store.updateExplorationNode(intentId, { state: "blocked", blockedReason: msg });
+				this.emit("error", task.id, `Worker ${workerId} failed: ${msg}`, { intentId });
+			}
 		} finally {
+			this.recordAgentUsage(task.id, intentId, workerId, endpoint.model, worker);
 			this.activeWorkers.delete(intentId);
+			this.taskControls.get(task.id)?.agents.delete(workerId);
 		}
 	}
 
@@ -648,8 +941,18 @@ export class TenguOrchestrator {
 			model: endpoint.model,
 			apiKey: endpoint.apiKey,
 		});
-		await agent.prompt(`Verify finding #${finding.id} (${finding.title}) and report whether it is still_vulnerable, fixed, or inconclusive.`);
-		this.recordAgentUsage(taskId, null, `retester-${findingId}`, endpoint.model, agent);
+		try {
+			await agent.prompt(`Verify finding #${finding.id} (${finding.title}) and report whether it is still_vulnerable, fixed, or inconclusive.`);
+			if (agent.state.errorMessage) {
+				throw new Error(`LLM error (${endpoint.model.provider}/${endpoint.model.id}): ${agent.state.errorMessage}`);
+			}
+			this.pool.markSuccess(endpoint.id);
+		} catch (err) {
+			this.pool.markFailure(endpoint.id, err instanceof Error ? err.message : String(err));
+			throw err;
+		} finally {
+			this.recordAgentUsage(taskId, null, `retester-${findingId}`, endpoint.model, agent);
+		}
 		const lastAssistant = [...agent.state.messages].reverse().find((m) => m.role === "assistant");
 		const notes =
 			lastAssistant && "content" in lastAssistant && Array.isArray(lastAssistant.content)
@@ -659,12 +962,28 @@ export class TenguOrchestrator {
 						.join("\n")
 				: "";
 
+		const toolEvidence = agent.state.messages
+			.filter((m) => m.role === "toolResult" && "content" in m && Array.isArray(m.content))
+			.slice(-3)
+			.map((m) =>
+				(m.content as Array<{ type: string; text?: string }>)
+					.filter((c) => c.type === "text" && c.text)
+					.map((c) => c.text!)
+					.join("\n"),
+			)
+			.join("\n---\n")
+			.slice(0, 4000);
+
 		const lower = notes.toLowerCase();
-		const status: FindingRetest["status"] = lower.includes("fixed")
-			? "fixed"
-			: lower.includes("still_vulnerable") || lower.includes("reproduced")
+		const status: FindingRetest["status"] =
+			lower.includes("still_vulnerable") ||
+			lower.includes("not fixed") ||
+			lower.includes("still vulnerable") ||
+			lower.includes("reproduced")
 				? "still_vulnerable"
-				: "inconclusive";
+				: /\bfixed\b|\bremediated\b|\bpatched\b/.test(lower)
+					? "fixed"
+					: "inconclusive";
 
 		if (status === "fixed") this.store.updateFindingStatus(finding.id, "fixed");
 		else if (status === "still_vulnerable") this.store.updateFindingStatus(finding.id, "verified");
@@ -674,7 +993,7 @@ export class TenguOrchestrator {
 			taskId,
 			status,
 			notes: notes.slice(0, 8000),
-			evidence: "",
+			evidence: maskSecrets(toolEvidence),
 		});
 	}
 
@@ -692,8 +1011,18 @@ export class TenguOrchestrator {
 				tools: [],
 			},
 		});
-		await agent.prompt(`Graph Overview:\n${JSON.stringify(overview, null, 2)}\n\nOperator Question: ${question}`);
-		this.recordAgentUsage(taskId, null, "sidequestion", endpoint.model, agent);
+		try {
+			await agent.prompt(`Graph Overview:\n${JSON.stringify(overview, null, 2)}\n\nOperator Question: ${question}`);
+			if (agent.state.errorMessage) {
+				throw new Error(`LLM error (${endpoint.model.provider}/${endpoint.model.id}): ${agent.state.errorMessage}`);
+			}
+			this.pool.markSuccess(endpoint.id);
+		} catch (err) {
+			this.pool.markFailure(endpoint.id, err instanceof Error ? err.message : String(err));
+			throw err;
+		} finally {
+			this.recordAgentUsage(taskId, null, "sidequestion", endpoint.model, agent);
+		}
 		const lastAssistant = [...agent.state.messages].reverse().find((m) => m.role === "assistant");
 		const answer =
 			lastAssistant && "content" in lastAssistant && Array.isArray(lastAssistant.content)

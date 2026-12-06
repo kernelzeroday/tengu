@@ -7,6 +7,7 @@ export * from "./http-ops.ts";
 export * from "./jobs.ts";
 export * from "./listener.ts";
 export * from "./notify.ts";
+export * from "./pdtm-ops.ts";
 export * from "./report.ts";
 export * from "./scopesentry.ts";
 export * from "./traffic-proxy.ts";

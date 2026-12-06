@@ -1,11 +1,22 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import {
+	createMcpToolName,
+	McpClient,
+	normalizeMcpInputSchema,
+	StdioTransport,
+	StreamableHttpTransport,
+	toLlmContent,
+	type McpTransport,
+} from "@earendil-works/pi-mcp";
 
 export interface McpServerSpec {
 	name: string;
 	transport: "stdio" | "http";
 	command?: string;
 	args?: string[];
+	env?: Record<string, string>;
 	url?: string;
 	headers?: Record<string, string>;
 	enabled?: boolean;
@@ -27,6 +38,7 @@ export function loadMcpServerConfigs(tenguHome: string): McpServerSpec[] {
 				transport: spec.url ? "http" : "stdio",
 				command: spec.command,
 				args: spec.args ?? [],
+				env: spec.env,
 				url: spec.url,
 				headers: spec.headers,
 				enabled: true,
@@ -35,5 +47,98 @@ export function loadMcpServerConfigs(tenguHome: string): McpServerSpec[] {
 		return out;
 	} catch {
 		return [];
+	}
+}
+
+export interface ConnectedMcpServer {
+	name: string;
+	client: McpClient;
+	tools: AgentTool<any>[];
+}
+
+/**
+ * Connects configured external MCP servers via `@earendil-works/pi-mcp` and adapts their tools
+ * into native Pi `AgentTool` instances for Planner, Worker, and Chat agents.
+ */
+export class McpToolBridge {
+	private readonly servers: ConnectedMcpServer[] = [];
+	private readonly errors: Array<{ server: string; error: string }> = [];
+
+	getTools(): AgentTool<any>[] {
+		return this.servers.flatMap((s) => s.tools);
+	}
+
+	getConnectionErrors(): Array<{ server: string; error: string }> {
+		return [...this.errors];
+	}
+
+	listConnectedServers(): Array<{ name: string; toolCount: number }> {
+		return this.servers.map((s) => ({ name: s.name, toolCount: s.tools.length }));
+	}
+
+	async connectSpecs(specs: McpServerSpec[], timeoutMs = 10_000): Promise<AgentTool<any>[]> {
+		for (const spec of specs) {
+			if (spec.enabled === false) continue;
+			let transport: McpTransport;
+			try {
+				if (spec.transport === "http") {
+					if (!spec.url) throw new Error(`MCP server "${spec.name}" missing url`);
+					transport = new StreamableHttpTransport({
+						url: spec.url,
+						headers: spec.headers,
+					});
+				} else {
+					if (!spec.command) throw new Error(`MCP server "${spec.name}" missing command`);
+					transport = new StdioTransport({
+						command: spec.command,
+						args: spec.args ?? [],
+						env: spec.env,
+					});
+				}
+				const client = new McpClient({
+					name: "tengu",
+					version: "0.1.0",
+					requestTimeoutMs: timeoutMs,
+				});
+				await client.connect(transport);
+				const tools = await client.listTools();
+				const adapted: AgentTool<any>[] = tools.map((tool) => {
+					const namespacedName = createMcpToolName(spec.name, tool.name);
+					const schema = normalizeMcpInputSchema(tool.inputSchema) ?? { type: "object", properties: {} };
+					return {
+						name: namespacedName,
+						label: `MCP ${spec.name}:${tool.name}`,
+						description: tool.description || `External MCP tool ${tool.name} from ${spec.name}`,
+						parameters: schema as any,
+						execute: async (_id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
+							const res = await client.callTool(tool.name, params ?? {}, { signal });
+							const content = toLlmContent(res);
+							return {
+								content: content.length > 0 ? content : [{ type: "text" as const, text: JSON.stringify(res) }],
+								details: { server: spec.name, tool: tool.name, isError: Boolean(res.isError) },
+							};
+						},
+					};
+				});
+				this.servers.push({ name: spec.name, client, tools: adapted });
+			} catch (err) {
+				this.errors.push({
+					server: spec.name,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		}
+		return this.getTools();
+	}
+
+	async connectFromHome(tenguHome: string, timeoutMs = 10_000): Promise<AgentTool<any>[]> {
+		const specs = loadMcpServerConfigs(tenguHome);
+		if (specs.length === 0) return [];
+		return this.connectSpecs(specs, timeoutMs);
+	}
+
+	async disconnectAll(): Promise<void> {
+		const toClose = this.servers.splice(0, this.servers.length);
+		await Promise.allSettled(toClose.map((s) => s.client.close()));
 	}
 }

@@ -85,7 +85,9 @@ function buildStoredZip(entries: Array<{ name: string; data: Buffer }>): Buffer 
 }
 
 function escapeXml(s: string): string {
+	// Strip illegal XML 1.0 control characters (\x00-\x08, \x0B, \x0C, \x0E-\x1F)
 	return s
+		.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
 		.replace(/&/g, "&amp;")
 		.replace(/</g, "&lt;")
 		.replace(/>/g, "&gt;")

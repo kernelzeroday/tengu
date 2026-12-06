@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { ArtifactRecord, TenguStore } from "@tengu/store";
 import { maskSecrets } from "./notify.ts";
 
@@ -120,6 +120,7 @@ export class EvidenceStore {
 	exportArtifact(artifactId: number, destPath: string): ArtifactRecord {
 		const check = this.verifyArtifact(artifactId);
 		if (!check.ok || !check.artifact) throw new Error(`Cannot export artifact #${artifactId}: ${check.reason}`);
+		mkdirSync(dirname(resolve(destPath)), { recursive: true });
 		copyFileSync(check.artifact.path, destPath);
 		return check.artifact;
 	}

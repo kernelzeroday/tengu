@@ -430,6 +430,7 @@ async function streamAssistantResponse(
 				await emit({ type: "message_start", message: { ...partialMessage } });
 				break;
 
+			case "prompt_progress":
 			case "text_start":
 			case "text_delta":
 			case "text_end":

@@ -186,18 +186,18 @@ ${rows || "<p>No findings recorded.</p>"}
 		const clean = (s: string) => (sanitize ? maskSecrets(s) : s);
 		const findings = this.store.listFindings(taskId);
 		const paragraphs: DocxParagraph[] = [
-			{ text: `Tengu Penetration Test Report — ${task.name}`, heading: 1 },
+			{ text: `Tengu Penetration Test Report — ${clean(task.name)}`, heading: 1 },
 			{ text: `Task #${task.id} | Status: ${task.status} | Generated: ${new Date().toISOString()}` },
 			{ text: `Findings (${findings.length})`, heading: 2 },
 		];
 		for (const f of findings) {
 			const retests = this.store.listFindingRetests(f.id);
-			paragraphs.push({ text: `[${f.severity.toUpperCase()}] #${f.id} ${f.title}`, heading: 3 });
+			paragraphs.push({ text: `[${f.severity.toUpperCase()}] #${f.id} ${clean(f.title)}`, heading: 3 });
 			paragraphs.push({ text: `Class: ${f.vulnClass} | Status: ${f.status} | CWE: ${f.cwe || "N/A"} | CVSS: ${f.cvss ?? "N/A"}` });
 			paragraphs.push({ text: clean(f.summary) });
 			if (f.reproduction) paragraphs.push({ text: `Reproduction:\n${clean(f.reproduction)}`, code: true });
 			if (f.evidence) paragraphs.push({ text: `Evidence:\n${clean(f.evidence)}`, code: true });
-			if (f.remediation) paragraphs.push({ text: `Remediation: ${f.remediation}` });
+			if (f.remediation) paragraphs.push({ text: `Remediation: ${clean(f.remediation)}` });
 			if (retests.length > 0) {
 				paragraphs.push({ text: `Verification History: ${retests.map((r) => `${r.status} (${r.createdAt.slice(0, 10)})`).join(", ")}` });
 			}
@@ -215,7 +215,15 @@ ${rows || "<p>No findings recorded.</p>"}
 		if (format === "json") {
 			return JSON.stringify(
 				{
-					finding: { ...f, summary: clean(f.summary), description: clean(f.description), reproduction: clean(f.reproduction), evidence: clean(f.evidence) },
+					finding: {
+						...f,
+						title: clean(f.title),
+						summary: clean(f.summary),
+						description: clean(f.description),
+						reproduction: clean(f.reproduction),
+						remediation: clean(f.remediation),
+						evidence: clean(f.evidence),
+					},
 					retests: retests.map((r) => ({ ...r, notes: clean(r.notes), evidence: clean(r.evidence) })),
 					artifacts,
 				},
@@ -240,10 +248,10 @@ ${rows || "<p>No findings recorded.</p>"}
 			);
 		}
 		if (format === "html") {
-			return `<!doctype html><html><head><meta charset="utf-8"><title>Finding #${f.id}</title></head><body><h1>[${f.severity.toUpperCase()}] ${escapeHtml(f.title)}</h1><p>${escapeHtml(clean(f.summary))}</p><pre>${escapeHtml(clean(f.evidence))}</pre></body></html>`;
+			return `<!doctype html><html><head><meta charset="utf-8"><title>Finding #${f.id}</title></head><body><h1>[${f.severity.toUpperCase()}] ${escapeHtml(clean(f.title))}</h1><p>${escapeHtml(clean(f.summary))}</p><pre>${escapeHtml(clean(f.evidence))}</pre></body></html>`;
 		}
 		const lines = [
-			`# [${f.severity.toUpperCase()}] Finding #${f.id}: ${f.title}`,
+			`# [${f.severity.toUpperCase()}] Finding #${f.id}: ${clean(f.title)}`,
 			"",
 			`- **Class**: ${f.vulnClass} | **Status**: ${f.status} | **CWE**: ${f.cwe || "N/A"} | **CVSS**: ${f.cvss ?? "N/A"}`,
 			"",
@@ -257,7 +265,7 @@ ${rows || "<p>No findings recorded.</p>"}
 			f.evidence ? `\`\`\`\n${clean(f.evidence)}\n\`\`\`` : "_None_",
 			"",
 			"## Remediation",
-			f.remediation || "_None_",
+			f.remediation ? clean(f.remediation) : "_None_",
 		];
 		if (retests.length > 0) {
 			lines.push("", "## Verification History");
@@ -268,7 +276,7 @@ ${rows || "<p>No findings recorded.</p>"}
 		if (artifacts.length > 0) {
 			lines.push("", "## Linked Evidence Artifacts");
 			for (const a of artifacts) {
-				lines.push(`- #${a!.id} ${a!.name} (sha256: \`${a!.sha256.slice(0, 16)}...\`)`);
+				lines.push(`- #${a!.id} ${clean(a!.name)} (sha256: \`${a!.sha256.slice(0, 16)}...\`)`);
 			}
 		}
 		return lines.join("\n");
@@ -280,12 +288,12 @@ ${rows || "<p>No findings recorded.</p>"}
 		const clean = (s: string) => (sanitize ? maskSecrets(s) : s);
 		const retests = this.store.listFindingRetests(findingId);
 		const paragraphs: DocxParagraph[] = [
-			{ text: `[${f.severity.toUpperCase()}] Finding #${f.id}: ${f.title}`, heading: 1 },
+			{ text: `[${f.severity.toUpperCase()}] Finding #${f.id}: ${clean(f.title)}`, heading: 1 },
 			{ text: `Class: ${f.vulnClass} | Status: ${f.status} | CWE: ${f.cwe || "N/A"} | CVSS: ${f.cvss ?? "N/A"}` },
 			{ text: clean(f.summary) },
 			...(f.reproduction ? [{ text: clean(f.reproduction), code: true }] : []),
 			...(f.evidence ? [{ text: clean(f.evidence), code: true }] : []),
-			...(f.remediation ? [{ text: `Remediation: ${f.remediation}` }] : []),
+			...(f.remediation ? [{ text: `Remediation: ${clean(f.remediation)}` }] : []),
 			...retests.map((r) => ({ text: `Retest (${r.status}): ${clean(r.notes)}` })),
 		];
 		return buildDocxBuffer(paragraphs);

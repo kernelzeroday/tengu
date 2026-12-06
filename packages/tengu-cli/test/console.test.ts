@@ -10,10 +10,13 @@ import { InterceptEngine } from "@tengu/intercept";
 import { SqliteTenguStore } from "@tengu/store";
 import {
 	ChatStreamState,
+	computeBackoffMs,
 	getStatusFilePath,
+	isTransientLlmError,
 	PickerModal,
 	renderMarkdown,
 	ScrollableModal,
+	shimmerText,
 	TenguCockpitApp,
 	TenguSessionManager,
 	type PiModelConfig,
@@ -102,14 +105,15 @@ test("Persistent JSONL sessions save, list, and resume full chat transcripts", a
 });
 
 test("Sparkle-grade ChatStreamState animates prefill -> thinking -> tool -> live streaming Markdown -> finalize", () => {
+	const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 	const cs = new ChatStreamState();
 	cs.start("inkling-2-mini");
-	assert.ok(cs.renderLive(70).join("\n").includes("Prefilling prompt…"));
+	assert.ok(stripAnsi(cs.renderLive(70).join("\n")).includes("Connecting…"));
 	cs.tick();
 	assert.ok(cs.renderLive(70).join("\n").includes("⠙"));
 
 	cs.onThinkingDelta("Checking port 8080 headers...");
-	assert.ok(cs.renderLive(70).join("\n").includes("Thinking…"));
+	assert.ok(stripAnsi(cs.renderLive(70).join("\n")).includes("Thinking…"));
 
 	cs.onToolStart("configure_task", { max_workers: 2 });
 	assert.ok(cs.renderLive(70).join("\n").includes("⚙ configure_task"));
@@ -493,10 +497,82 @@ test("Narrow terminal resize (60x18, 80x22, 140x40) stays within exact viewport 
 			}
 			const modal = new ScrollableModal("Narrow Modal", ["Long line ".repeat(20)]);
 			for (const l of modal.render(Math.min(cols - 4, 80), rows - 4)) {
-				assert.ok(visibleWidth(l) <= Math.max(50, cols), `Modal overflow at ${cols}x${rows}`);
+				assert.ok(visibleWidth(l) <= cols, `Modal overflow at ${cols}x${rows}`);
 			}
 		}
 		assert.ok(app.render(60).length === 18);
+	} finally {
+		store.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Sparkle TUI patterns: deterministic RGB shimmer, transient error classification, exponential backoff, and live retry recovery", async () => {
+	// 1. Deterministic shimmer moves across frames while preserving visible text
+	const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+	const f1 = shimmerText("Thinking", 4, [0, 0, 0], [255, 255, 255]);
+	const f2 = shimmerText("Thinking", 8, [0, 0, 0], [255, 255, 255]);
+	assert.equal(stripAnsi(f1), "Thinking");
+	assert.notEqual(f1, f2);
+
+	// 2. Transient error classification (matches sparkle-core/src/error.rs)
+	for (const transient of ["HTTP 429 Too Many Requests", "HTTP 503 Service Unavailable", "fetch failed: ECONNREFUSED", "request timed out"]) {
+		assert.equal(isTransientLlmError(transient), true, transient);
+	}
+	for (const permanent of ["HTTP 400 Bad Request", "HTTP 401 Unauthorized", "HTTP 403 Forbidden", "HTTP 404 Not Found"]) {
+		assert.equal(isTransientLlmError(permanent), false, permanent);
+	}
+
+	// 3. Exponential backoff with 0..25% jitter capped at 30s
+	assert.equal(computeBackoffMs(1000, 1, 30_000, 0), 1000);
+	assert.equal(computeBackoffMs(1000, 2, 30_000, 0), 2000);
+	assert.equal(computeBackoffMs(1000, 3, 30_000, 0.25), 5000);
+	assert.equal(computeBackoffMs(1000, 10, 30_000, 0), 30_000);
+
+	// 4. Prefill progress + retry countdown rendering + error /retry hint in ChatStreamState
+	const cs = new ChatStreamState();
+	cs.start("inkling-2-mini");
+	cs.onPromptProgress({ processed: 83_000, total: 197_000, cache: 12_000, timeMs: 2_000 });
+	const livePrefill = stripAnsi(cs.renderLive(80).join("\n"));
+	assert.ok(livePrefill.includes("Prefilling 42% (83k/197k), 12k cached"), livePrefill);
+	assert.ok(livePrefill.includes("━"), "Should render prefill progress bar");
+	cs.onRetrying({ attempt: 1, max: 3, retryAtMs: Date.now() + 2500, reason: "HTTP 503 overloaded" });
+	const liveRetry = stripAnsi(cs.renderLive(80).join("\n"));
+	assert.ok(liveRetry.includes("Retrying in"));
+	assert.ok(liveRetry.includes("(1/3)"));
+	cs.errorMessage = "HTTP 503 overloaded";
+	const finalLines = stripAnsi(cs.finalize(80).join("\n"));
+	assert.ok(finalLines.includes("/retry to try again"));
+
+	// 5. End-to-end automatic transient retry recovery in TenguCockpitApp
+	const dir = mkdtempSync(join(tmpdir(), "tengu-retry-"));
+	const store = new SqliteTenguStore(":memory:");
+	try {
+		let calls = 0;
+		const baseCfg = makeMockPiConfig("Recovered after retry!");
+		const flakyCfg: PiModelConfig = {
+			...baseCfg,
+			streamFn: (model, ctx, opts) => {
+				calls++;
+				if (calls === 1) {
+					throw new Error("HTTP 503 Service Unavailable");
+				}
+				return baseCfg.streamFn(model, ctx, opts);
+			},
+		};
+		const app = new TenguCockpitApp({
+			store,
+			intercept: new InterceptEngine({ store }),
+			piConfig: flakyCfg,
+			tenguHome: dir,
+			getRows: () => 24,
+		});
+		app.retryBaseMs = 20;
+		app.maxRetries = 2;
+		await app.submitPrompt("hello retry");
+		assert.equal(calls, 2, "Expected 1 transient failure followed by 1 successful retry");
+		assert.equal(app.lastFailedPrompt, null);
+		assert.ok(app.chatLines.join("\n").includes("Recovered after retry!"));
 	} finally {
 		store.close();
 		rmSync(dir, { recursive: true, force: true });

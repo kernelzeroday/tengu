@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Agent, type AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	type Component,
@@ -18,8 +18,10 @@ import {
 } from "@earendil-works/pi-tui";
 import {
 	buildMainAgentPrompt,
+	compactAgentMessages,
 	type LiveTaskStatusSnapshot,
 	loadSkills,
+	summarizeCompaction,
 	type TenguEngineEvent,
 	type TenguOrchestrator,
 	type TenguSkill,
@@ -27,7 +29,7 @@ import {
 import { InterceptEngine } from "@tengu/intercept";
 import { EvidenceStore, maskTrafficRecord, ReportGenerator, type ReportFormat } from "@tengu/ops";
 import type { ApprovalRequest, Severity, TenguStore } from "@tengu/store";
-import { ChatStreamState } from "./chat-stream.ts";
+import { ChatStreamState, computeBackoffMs, isTransientLlmError } from "./chat-stream.ts";
 import {
 	getBackgroundTaskStatus,
 	signalBackgroundPauseToggle,
@@ -75,11 +77,15 @@ const SLASH_COMMANDS = [
 	"/new",
 	"/sessions",
 	"/model",
+	"/attach",
+	"/compact",
+	"/continue",
 	"/bg",
 	"/pause",
 	"/resume",
 	"/stop",
 	"/report",
+	"/retry",
 	"/rules",
 	"/skills",
 	"/tasks",
@@ -256,8 +262,8 @@ export class PickerModal implements Component {
 	invalidate(): void {}
 
 	render(width: number): string[] {
-		const w = Math.min(Math.max(52, width), 84);
-		const innerW = w - 4;
+		const w = Math.max(16, Math.min(width, 84));
+		const innerW = Math.max(8, w - 4);
 		const visibleRows = Math.min(14, Math.max(4, this.items.length));
 		const win = sliceWindow(this.items, this.selectedIndex, visibleRows);
 
@@ -327,10 +333,15 @@ export class TenguCockpitApp implements Component {
 	private exitArm: { key: "c" | "d"; at: number } | null = null;
 	private tabCompleteState: { prefix: string; matches: string[]; idx: number } | null = null;
 	public chatScrollOffset = 0;
+	private lastWrappedChatLen = 0;
 	public chatBusy = false;
 	public readonly chatStream = new ChatStreamState();
 	private chatAnimTimer: NodeJS.Timeout | null = null;
 	private chatAgent: Agent | null = null;
+	public lastFailedPrompt: string | null = null;
+	private retryAbortController: AbortController | null = null;
+	public maxRetries = 3;
+	public retryBaseMs = 1000;
 
 	public readonly promptInput = new Input({
 		prompt: "",
@@ -420,22 +431,24 @@ export class TenguCockpitApp implements Component {
 
 	private handleExitChord(key: "c" | "d"): void {
 		// Ctrl+C while streaming aborts generation first
-		if (key === "c" && this.chatBusy && this.chatAgent) {
+		if (key === "c" && this.chatBusy && (this.chatAgent || this.retryAbortController)) {
 			this.exitArm = null;
 			this.chatStream.aborted = true;
-			this.chatAgent.abort();
+			this.retryAbortController?.abort();
+			this.chatAgent?.abort();
 			this.setStatus("Aborted generation");
 			return;
 		}
 		// Ctrl+C with text in prompt clears the prompt first
-		if (key === "c" && this.promptInput.getValue().length > 0) {
+		if (key === "c" && (this.promptInput.getValue().length > 0 || this.multilinePrefix.length > 0)) {
 			this.exitArm = null;
 			this.promptInput.setValue("");
+			this.multilinePrefix = "";
 			this.setStatus("Cleared input");
 			return;
 		}
 		// Ctrl+D only arms exit when prompt is empty
-		if (key === "d" && this.promptInput.getValue().length > 0) {
+		if (key === "d" && (this.promptInput.getValue().length > 0 || this.multilinePrefix.length > 0)) {
 			return;
 		}
 		const now = Date.now();
@@ -450,9 +463,10 @@ export class TenguCockpitApp implements Component {
 
 	private handleEscapeKey(): boolean {
 		this.exitArm = null;
-		if (this.chatBusy && this.chatAgent) {
+		if (this.chatBusy && (this.chatAgent || this.retryAbortController)) {
 			this.chatStream.aborted = true;
-			this.chatAgent.abort();
+			this.retryAbortController?.abort();
+			this.chatAgent?.abort();
 			this.setStatus("Aborted generation");
 			return true;
 		}
@@ -461,8 +475,9 @@ export class TenguCockpitApp implements Component {
 			this.setStatus("Cleared queued messages");
 			return true;
 		}
-		if (this.promptInput.getValue().length > 0) {
+		if (this.promptInput.getValue().length > 0 || this.multilinePrefix.length > 0) {
 			this.promptInput.setValue("");
+			this.multilinePrefix = "";
 			this.setStatus("Cleared input");
 			return true;
 		}
@@ -987,6 +1002,54 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 				this.onOpenOverlay?.("detail", { title: `Usage & Cost — Task #${this.activeTaskId}`, markdown: md });
 				return;
 			}
+			case "/attach": {
+				const rawPath = rest.join(" ").trim();
+				if (!rawPath) {
+					this.pushChatLine(theme.amber("Usage: /attach <file-path>"));
+					return;
+				}
+				const fullPath = resolve(rawPath);
+				if (!existsSync(fullPath)) {
+					this.pushChatLine(theme.crimson(`File not found: ${fullPath}`));
+					return;
+				}
+				try {
+					const content = readFileSync(fullPath, "utf8").slice(0, 32_768);
+					const block = `[Attached file: ${fullPath}]\n\`\`\`\n${content}\n\`\`\`\n`;
+					this.multilinePrefix = this.multilinePrefix ? `${this.multilinePrefix}\n${block}` : block;
+					this.pushChatLine(theme.emerald(`Attached ${fullPath} (${content.length} chars) to next prompt.`));
+				} catch (err) {
+					this.pushChatLine(theme.crimson(`Could not read ${fullPath}: ${err instanceof Error ? err.message : String(err)}`));
+				}
+				return;
+			}
+			case "/compact": {
+				if (!this.chatAgent) {
+					this.pushChatLine(theme.muted("No active conversation context to compact yet."));
+					return;
+				}
+				const before = this.chatAgent.state.messages;
+				const after = compactAgentMessages(before, { keepRecent: 6, maxMessages: 24 });
+				this.chatAgent.state.messages = after;
+				const summary = summarizeCompaction(before, after);
+				this.pushChatLine(theme.violet(`─── [compacted] ${summary} ───`));
+				this.setStatus(summary);
+				return;
+			}
+			case "/retry": {
+				if (this.chatBusy) {
+					this.pushChatLine(theme.amber("Already responding — press Esc to abort first."));
+					return;
+				}
+				if (!this.lastFailedPrompt) {
+					this.pushChatLine(theme.muted("Nothing to retry."));
+					return;
+				}
+				const toRetry = this.lastFailedPrompt;
+				this.lastFailedPrompt = null;
+				void this.runStreamingChat(toRetry);
+				return;
+			}
 			case "/report":
 				if (this.activeTaskId == null) this.pushChatLine(theme.amber("No active task yet."));
 				else this.onOpenOverlay?.("report");
@@ -1002,6 +1065,38 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 			case "/bg":
 				this.triggerBackgroundRun();
 				return;
+			case "/continue": {
+				if (this.activeTaskId == null) {
+					this.pushChatLine(theme.amber("No active task yet — tell Tengu what target to test first."));
+					return;
+				}
+				let rounds = 4;
+				let workers: number | undefined;
+				let turns: number | undefined;
+				for (let i = 0; i < rest.length; i++) {
+					const tok = rest[i]!;
+					if ((tok === "--workers" || tok === "--max-workers") && rest[i + 1]) {
+						workers = Number(rest[++i]);
+					} else if ((tok === "--turns" || tok === "--max-turns") && rest[i + 1]) {
+						turns = Number(rest[++i]);
+					} else if (/^\d+$/.test(tok)) {
+						rounds = Math.max(1, Number(tok));
+					}
+				}
+				if (workers != null || turns != null) {
+					this.store.updateTaskConfig(this.activeTaskId, {
+						...(workers != null && Number.isFinite(workers) && workers > 0 ? { maxWorkers: workers } : {}),
+						...(turns != null && Number.isFinite(turns) && turns > 0 ? { maxTurns: turns } : {}),
+					});
+					this.pushChatLine(
+						theme.cyan(
+							`Updated Task #${this.activeTaskId} config (${workers != null ? `max_workers=${workers}` : ""}${workers != null && turns != null ? ", " : ""}${turns != null ? `max_turns=${turns}` : ""}).`,
+						),
+					);
+				}
+				this.triggerBackgroundRun(this.activeTaskId, rounds);
+				return;
+			}
 			case "/pause":
 			case "/resume":
 				this.togglePauseResume();
@@ -1051,6 +1146,18 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 				});
 			}
 		}
+		const totalChars = out.reduce((acc, m) => {
+			const c = (m as { content?: unknown }).content;
+			return acc + (typeof c === "string" ? c.length : JSON.stringify(c ?? "").length);
+		}, 0);
+		const ctxTokens = this.activeEndpoint?.model.contextWindow ?? 128_000;
+		const charThreshold = Math.floor(ctxTokens * 4 * 0.6);
+		if (out.length > 40 || totalChars > charThreshold) {
+			const compacted = compactAgentMessages(out, { keepRecent: 10, maxMessages: 32 });
+			const summary = summarizeCompaction(out, compacted);
+			this.pushChatLine(theme.violet(`─── [auto-compacted on resume] ${summary} ───`));
+			return compacted;
+		}
 		return out;
 	}
 
@@ -1084,12 +1191,32 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 		}, 100);
 
 		let unsub: (() => void) | null = null;
+		let hasProducedOutput = false;
+		const sleepAbortable = (ms: number): Promise<boolean> =>
+			new Promise((resolveSleep) => {
+				const ac = new AbortController();
+				this.retryAbortController = ac;
+				const t = setTimeout(() => {
+					this.retryAbortController = null;
+					resolveSleep(true);
+				}, ms);
+				ac.signal.addEventListener(
+					"abort",
+					() => {
+						clearTimeout(t);
+						this.retryAbortController = null;
+						resolveSleep(false);
+					},
+					{ once: true },
+				);
+			});
+
 		try {
-			if (!this.chatAgent) {
-				const task = this.store.getTask(this.activeTaskId);
+			const createChatAgent = () => {
+				const task = this.store.getTask(this.activeTaskId!);
 				const tools = this.orchestrator
 					? this.orchestrator
-							.createToolSet(this.activeTaskId, null, "mainagent", {
+							.createToolSet(this.activeTaskId!, null, "mainagent", {
 								onTaskChanged: (newTaskId) => {
 									this.activeTaskId = newTaskId;
 									this.sessions.updateHeader(this.currentSession.header.id, { taskId: newTaskId });
@@ -1108,8 +1235,9 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 							.allTools()
 					: [];
 
-				this.chatAgent = new Agent({
-					streamFn: this.piConfig.streamFn,
+				return new Agent({
+					streamFn: this.piConfig!.streamFn,
+					transformContext: async (msgs) => compactAgentMessages(msgs),
 					getApiKey: apiKey ? () => apiKey : undefined,
 					initialState: {
 						systemPrompt: buildMainAgentPrompt(task),
@@ -1131,30 +1259,91 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 						return undefined;
 					},
 				});
+			};
+
+			if (!this.chatAgent) {
+				this.chatAgent = createChatAgent();
 			}
 
-			unsub = this.chatAgent.subscribe((ev) => {
-				if (ev.type === "message_update") {
-					const ae = ev.assistantMessageEvent;
-					if (ae.type === "thinking_delta") {
-						this.chatStream.onThinkingDelta(ae.delta);
+			const bindAgent = (agent: Agent) =>
+				agent.subscribe((ev) => {
+					if (ev.type === "message_update") {
+						const ae = ev.assistantMessageEvent;
+						if (ae.type === "prompt_progress") {
+							this.chatStream.onPromptProgress(ae.progress);
+							this.onRenderNeeded?.();
+						} else if (ae.type === "thinking_delta") {
+							hasProducedOutput = true;
+							this.chatStream.onThinkingDelta(ae.delta);
+							this.onRenderNeeded?.();
+						} else if (ae.type === "text_delta") {
+							hasProducedOutput = true;
+							this.chatStream.onTextDelta(ae.delta);
+							this.onRenderNeeded?.();
+						}
+					} else if (ev.type === "tool_execution_start") {
+						hasProducedOutput = true;
+						this.chatStream.onToolStart(ev.toolName, ev.args);
 						this.onRenderNeeded?.();
-					} else if (ae.type === "text_delta") {
-						this.chatStream.onTextDelta(ae.delta);
+					} else if (ev.type === "tool_execution_end") {
+						this.chatStream.onToolEnd(ev.toolName, ev.isError);
 						this.onRenderNeeded?.();
 					}
-				} else if (ev.type === "tool_execution_start") {
-					this.chatStream.onToolStart(ev.toolName, ev.args);
-					this.onRenderNeeded?.();
-				} else if (ev.type === "tool_execution_end") {
-					this.chatStream.onToolEnd(ev.toolName, ev.isError);
-					this.onRenderNeeded?.();
+				});
+
+			// Sparkle-parity safe-only retry loop with exponential backoff + jitter
+			let attempt = 0;
+			let finalError: string | null = null;
+			while (true) {
+				unsub?.();
+				unsub = bindAgent(this.chatAgent);
+				let attemptErr: string | null = null;
+				try {
+					await this.chatAgent.prompt(prompt);
+					if (this.chatAgent.state.errorMessage && !this.chatStream.aborted) {
+						attemptErr = this.chatAgent.state.errorMessage;
+					}
+				} catch (err) {
+					attemptErr = err instanceof Error ? err.message : String(err);
 				}
-			});
 
-			await this.chatAgent.prompt(prompt);
+				if (!attemptErr || this.chatStream.aborted) {
+					finalError = null;
+					break;
+				}
+				if (!hasProducedOutput && isTransientLlmError(attemptErr) && attempt < this.maxRetries) {
+					attempt++;
+					const delayMs = computeBackoffMs(this.retryBaseMs, attempt);
+					this.chatStream.onRetrying({
+						attempt,
+						max: this.maxRetries,
+						retryAtMs: Date.now() + delayMs,
+						reason: attemptErr,
+					});
+					this.setStatus(`Retrying (${attempt}/${this.maxRetries})… Esc to abort`);
+					this.onRenderNeeded?.();
+					const continued = await sleepAbortable(delayMs);
+					if (!continued || this.chatStream.aborted) {
+						finalError = null;
+						break;
+					}
+					this.chatStream.clearRetrying();
+					// Rebuild clean agent without the failed turn so retry doesn't duplicate user message
+					this.chatAgent = createChatAgent();
+					continue;
+				}
+				finalError = attemptErr;
+				break;
+			}
 
-			if (!this.chatStream.responseText) {
+			if (finalError) {
+				this.lastFailedPrompt = prompt;
+				this.chatStream.errorMessage = finalError;
+			} else {
+				this.lastFailedPrompt = null;
+			}
+
+			if (!this.chatStream.responseText && !finalError) {
 				const last = [...this.chatAgent.state.messages].reverse().find((m) => m.role === "assistant");
 				const fallbackText =
 					last && "content" in last && Array.isArray(last.content)
@@ -1164,9 +1353,6 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 								.join("\n")
 						: "";
 				if (fallbackText) this.chatStream.responseText = fallbackText;
-				else if (last && "errorMessage" in last && last.errorMessage) {
-					this.pushChatLine(theme.crimson(`Model error: ${last.errorMessage}`));
-				}
 			}
 
 			// Persist assistant turn to JSONL session
@@ -1188,14 +1374,15 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 			if (this.currentSession.header.id === owningSessionId) {
 				this.pushChatLine(committed.join("\n"));
 			}
-			this.setStatus(`Ready (${model.id})`);
+			this.setStatus(finalError ? `Error: ${finalError} (/retry to try again)` : `Ready (${model.id})`);
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
+			this.lastFailedPrompt = prompt;
+			this.chatStream.errorMessage = msg;
 			const mainW = this.sidebarOpen ? Math.floor((this.lastWidth - 1) * 0.67) : this.lastWidth;
 			const committed = this.chatStream.finalize(Math.max(36, mainW - 4));
 			if (committed.length > 0) this.pushChatLine(committed.join("\n"));
 			if (!this.chatStream.aborted) {
-				this.pushChatLine(theme.crimson(`Chat error: ${msg}`));
 				this.setStatus(`Error: ${msg}`);
 			}
 		} finally {
@@ -1293,26 +1480,60 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 		const endIdx = wrapped.length - clamped;
 		const startIdx = Math.max(0, endIdx - cap);
 
-		const sub = clamped > 0 ? `↑${clamped} lines` : this.chatBusy ? "streaming…" : `session ${this.currentSession.header.id.slice(-8)}`;
+		// Scroll-lock: while scrolled up, new streaming lines must not drag the reader's view
+		if (this.chatScrollOffset > 0 && wrapped.length > this.lastWrappedChatLen) {
+			this.chatScrollOffset += wrapped.length - this.lastWrappedChatLen;
+		}
+		this.lastWrappedChatLen = wrapped.length;
+
+		// Sparkle-parity queued message preview lines above prompt
+		const queuePreviewLines: string[] = [];
+		if (this.queuedMessages.length > 0 && height >= 10) {
+			const maxShown = 3;
+			const skipped = Math.max(0, this.queuedMessages.length - maxShown);
+			if (skipped > 0) {
+				queuePreviewLines.push(theme.subtle(`  … ${skipped} more queued`));
+			}
+			const shownQueue = this.queuedMessages.slice(skipped);
+			for (let qi = 0; qi < shownQueue.length; qi++) {
+				const firstLine = shownQueue[qi]!.split("\n")[0] ?? "";
+				const maxLen = Math.max(10, width - 16);
+				const preview = firstLine.length > maxLen ? `${firstLine.slice(0, maxLen - 1)}…` : firstLine;
+				const tag = qi === shownQueue.length - 1 ? "queued ↑" : "queued  ";
+				queuePreviewLines.push(`${theme.subtle(` ${tag} `)}${theme.muted(preview)}`);
+			}
+		}
+
+		const prefixLines = this.multilinePrefix ? this.multilinePrefix.split("\n").slice(-3) : [];
+		const inputPanelH = Math.min(Math.max(3, 3 + prefixLines.length), Math.max(3, height - 4 - queuePreviewLines.length));
+		const actualLogH = Math.max(4, height - inputPanelH - queuePreviewLines.length);
+		const actualLogInnerH = Math.max(1, actualLogH - 2);
+		const actualMaxScroll = Math.max(0, wrapped.length - actualLogInnerH);
+		const actualClamped = Math.min(this.chatScrollOffset, actualMaxScroll);
+		const actualEndIdx = Math.max(0, wrapped.length - actualClamped);
+		const actualStartIdx = Math.max(0, actualEndIdx - actualLogInnerH);
+
+		const sub = actualClamped > 0 ? `↑${actualClamped} lines` : this.chatBusy ? (this.chatStream.retrying ? `retrying ${this.chatStream.retrying.attempt}/${this.chatStream.retrying.max}…` : "streaming…") : `session ${this.currentSession.header.id.slice(-8)}`;
 		const logPanel = renderPanel({
 			title: "Chat",
 			subtitle: sub,
-			lines: wrapped.slice(startIdx, endIdx),
+			lines: wrapped.slice(actualStartIdx, actualEndIdx),
 			width,
-			height: logH,
+			height: actualLogH,
 			active: false,
-			scroll: { offset: startIdx, total: wrapped.length },
+			scroll: { offset: actualStartIdx, total: wrapped.length },
 		});
 
 		const inputLine = this.promptInput.render(Math.max(12, width - 4))[0] ?? "";
+		const composerLines = [...prefixLines.map((l) => theme.muted(`│ ${l}`)), inputLine];
 		const inputPanel = renderPanel({
-			title: this.queuedMessages.length > 0 ? `Prompt · ${this.queuedMessages.length} queued (↑ to edit)` : this.chatBusy ? "Prompt · Generating (Enter queues · Esc aborts)" : "Prompt",
-			lines: [inputLine],
+			title: this.queuedMessages.length > 0 ? `Prompt · ${this.queuedMessages.length} queued (↑ to edit)` : this.chatBusy ? "Prompt · Generating (Enter queues · Esc aborts)" : prefixLines.length > 0 ? `Prompt · ${prefixLines.length + 1} lines (Enter sends · Esc clears)` : "Prompt",
+			lines: composerLines,
 			width,
-			height: 3,
+			height: inputPanelH,
 			active: true,
 		});
-		return [...logPanel, ...inputPanel];
+		return [...logPanel, ...queuePreviewLines.map((l) => padRight(l, width)), ...inputPanel];
 	}
 
 	private renderSidebar(width: number, height: number): string[] {
@@ -1482,7 +1703,7 @@ export function startTenguTui(options: TenguTuiOptions): TenguCockpitApp {
 		activeScrollModal = modal;
 		activeOverlay = tui.showOverlay(modal, {
 			anchor: "center",
-			width: Math.min(90, Math.max(54, (terminal.columns || 100) - 8)),
+			width: Math.min(90, Math.max(20, (terminal.columns || 100) - 6)),
 		});
 		tui.setFocus(modal);
 		tui.requestRender();
@@ -1497,7 +1718,7 @@ export function startTenguTui(options: TenguTuiOptions): TenguCockpitApp {
 			tui.requestRender();
 		};
 		activePickerModal = modal;
-		activeOverlay = tui.showOverlay(modal, { anchor: "center", width: Math.min(82, Math.max(54, (terminal.columns || 100) - 10)) });
+		activeOverlay = tui.showOverlay(modal, { anchor: "center", width: Math.min(82, Math.max(20, (terminal.columns || 100) - 6)) });
 		tui.setFocus(modal);
 		tui.requestRender();
 	};
@@ -1714,7 +1935,12 @@ export function startTenguTui(options: TenguTuiOptions): TenguCockpitApp {
 					const outPath = join(outDir, `task-${reportModalState.taskId}.${ext}`);
 					try {
 						mkdirSync(outDir, { recursive: true, mode: 0o700 });
-						writeFileSync(outPath, reportModalState.content, { encoding: "utf8", mode: 0o600 });
+						if (fmt === "docx") {
+							const buf = new ReportGenerator(options.store).generateDocx(reportModalState.taskId);
+							writeFileSync(outPath, buf, { mode: 0o600 });
+						} else {
+							writeFileSync(outPath, reportModalState.content, { encoding: "utf8", mode: 0o600 });
+						}
 						app.setStatus(`Saved ${fmt} report to ${outPath}`);
 					} catch (err) {
 						app.setStatus(`Could not save report: ${err instanceof Error ? err.message : String(err)}`);

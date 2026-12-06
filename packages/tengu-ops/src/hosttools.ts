@@ -1,4 +1,5 @@
 import { accessSync, constants } from "node:fs";
+import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
 export interface HostToolInfo {
@@ -12,15 +13,27 @@ const KNOWN_HOST_TOOLS: Array<Omit<HostToolInfo, "path">> = [
 	// Recon & Network
 	{ name: "nmap", category: "recon", note: "Port & service scanner" },
 	{ name: "masscan", category: "recon", note: "High-speed TCP port scanner" },
+	{ name: "naabu", category: "recon", note: "Fast SYN/CONNECT port scanner (ProjectDiscovery)" },
 	{ name: "subfinder", category: "recon", note: "Passive subdomain enumeration" },
 	{ name: "amass", category: "recon", note: "Attack surface & ASN mapping" },
+	{ name: "asnmap", category: "recon", note: "ASN & IP range mapping (ProjectDiscovery)" },
+	{ name: "cdncheck", category: "recon", note: "CDN/WAF/cloud IP classifier (ProjectDiscovery)" },
+	{ name: "mapcidr", category: "recon", note: "CIDR range expansion & aggregation" },
+	{ name: "shuffledns", category: "recon", note: "Active subdomain brute-forcing & resolution" },
+	{ name: "alterx", category: "recon", note: "Subdomain permutation generator" },
+	{ name: "uncover", category: "recon", note: "Exposed host discovery across search engines" },
+	{ name: "cloudlist", category: "recon", note: "Multi-cloud asset discovery" },
 	{ name: "dig", category: "network", note: "DNS lookup utility" },
+	{ name: "dnsx", category: "network", note: "Fast multi-purpose DNS toolkit (ProjectDiscovery)" },
 	{ name: "doggo", category: "network", note: "Modern DNS client" },
 	{ name: "ss", category: "network", note: "Local socket inspection" },
 	{ name: "nc", category: "network", note: "Netcat TCP/UDP utility" },
 	{ name: "tshark", category: "network", note: "CLI packet analyzer" },
 	// Web & API
 	{ name: "httpx", category: "web", note: "Fast HTTP prober & tech fingerprinter" },
+	{ name: "katana", category: "web", note: "Headless/standard web crawler & endpoint extractor" },
+	{ name: "urlfinder", category: "web", note: "Passive URL & endpoint discovery" },
+	{ name: "proxify", category: "web", note: "HTTP/HTTPS recording & replay proxy" },
 	{ name: "ffuf", category: "web", note: "Fast web fuzzer" },
 	{ name: "gobuster", category: "web", note: "Directory & DNS brute-forcer" },
 	{ name: "feroxbuster", category: "web", note: "Recursive content discovery" },
@@ -30,11 +43,13 @@ const KNOWN_HOST_TOOLS: Array<Omit<HostToolInfo, "path">> = [
 	{ name: "grpcurl", category: "web", note: "gRPC inspection & invocation" },
 	// Scanners
 	{ name: "nuclei", category: "scanner", note: "Template-based vulnerability scanner" },
+	{ name: "interactsh-client", category: "scanner", note: "OOB callback & blind vulnerability verification client" },
 	{ name: "sqlmap", category: "scanner", note: "SQL injection verification tool" },
 	{ name: "nikto", category: "scanner", note: "Web server scanner" },
 	{ name: "hydra", category: "scanner", note: "Auth testing utility (rate-limit carefully)" },
 	// TLS & Crypto
 	{ name: "openssl", category: "crypto_tls", note: "TLS certificate & cipher inspection" },
+	{ name: "tlsx", category: "crypto_tls", note: "Fast TLS/SSL probe & certificate analyzer" },
 	{ name: "step", category: "crypto_tls", note: "X.509/JWT/PKI toolkit" },
 	{ name: "jwtui", category: "crypto_tls", note: "JWT inspector" },
 	// Supply chain & secrets
@@ -69,6 +84,10 @@ function findExecutableOnPath(bin: string, pathDirs: string[]): string | null {
  */
 export function discoverHostTools(envPath = process.env.PATH ?? ""): HostToolInfo[] {
 	const dirs = envPath.split(delimiter).filter(Boolean);
+	const pdtmBin = join(homedir(), ".pdtm", "go", "bin");
+	if (!dirs.includes(pdtmBin)) {
+		dirs.push(pdtmBin);
+	}
 	const found: HostToolInfo[] = [];
 	for (const spec of KNOWN_HOST_TOOLS) {
 		const resolved = findExecutableOnPath(spec.name, dirs);

@@ -43,7 +43,7 @@ test("TenguRpcHandler handles core JSON-RPC 2.0 workflow", async () => {
 	}
 });
 
-test("TenguCockpitApp renders chat-first cockpit and all sidebar modes within viewport bounds", () => {
+test("TenguCockpitApp renders chat-first cockpit and all sidebar modes within viewport bounds", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "tengu-cockpit-"));
 	const store = new SqliteTenguStore(":memory:");
 	try {
@@ -75,6 +75,15 @@ test("TenguCockpitApp renders chat-first cockpit and all sidebar modes within vi
 		for (const line of fullLines) {
 			assert.ok(visibleWidth(line) <= 100);
 		}
+
+		// RPC parity methods + JSON-RPC 2.0 -32601 error code
+		const rpc = new TenguRpcHandler(store);
+		const unknownRes = await rpc.handle({ jsonrpc: "2.0", id: 99, method: "no.such.method" });
+		assert.equal(unknownRes.error?.code, -32601);
+		const usageRes = await rpc.handle({ jsonrpc: "2.0", id: 100, method: "usage.breakdown", params: { taskId: task.id } });
+		assert.ok(!usageRes.error);
+		const archiveRes = await rpc.handle({ jsonrpc: "2.0", id: 101, method: "archive.export", params: { taskId: task.id } });
+		assert.ok(!archiveRes.error);
 	} finally {
 		store.close();
 		rmSync(dir, { recursive: true, force: true });

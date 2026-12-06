@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { networkInterfaces } from "node:os";
 import type { TenguStore, VulnIntelEntry } from "@tengu/store";
+import { resolvePdtmBinary } from "./pdtm-ops.ts";
 
 export class VulnIntelService {
 	private readonly store: TenguStore;
@@ -126,15 +127,20 @@ export class VulnIntelService {
 		severity?: string;
 		timeoutMs?: number;
 	}): Promise<{ available: boolean; exitCode: number; findings: unknown[]; rawOutput: string }> {
-		const args = ["-u", input.target, "-jsonl", "-silent"];
+		const target = input.target.trim();
+		if (!target || target.startsWith("-")) {
+			throw new Error(`Invalid nuclei target: "${input.target}"`);
+		}
+		const args = ["-u", target, "-jsonl", "-silent"];
 		if (input.templates?.length) {
 			for (const t of input.templates) args.push("-t", t);
 		}
 		if (input.severity) {
 			args.push("-severity", input.severity);
 		}
+		const nucleiBin = resolvePdtmBinary("nuclei") ?? "nuclei";
 		return new Promise((resolve) => {
-			const child = spawn("nuclei", args, { stdio: ["ignore", "pipe", "pipe"] });
+			const child = spawn(nucleiBin, args, { stdio: ["ignore", "pipe", "pipe"] });
 			let stdout = "";
 			let stderr = "";
 			let settled = false;

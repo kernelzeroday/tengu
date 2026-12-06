@@ -89,14 +89,21 @@ export function matchCidr(ip: string, cidr: string): boolean {
 
 export function extractHost(target: string): string {
 	const trimmed = target.trim();
-	if (/^https?:\/\//i.test(trimmed)) {
+	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
 		try {
-			return new URL(trimmed).hostname.toLowerCase();
+			return new URL(trimmed).hostname.replace(/^\[|\]$/g, "").toLowerCase();
 		} catch {
 			return trimmed.toLowerCase();
 		}
 	}
-	return trimmed.replace(/:\d+$/, "").toLowerCase();
+	// Strip path/query/fragment if present without scheme (e.g. "example.com:8080/admin?x=1")
+	const authority = trimmed.split(/[/?#]/, 1)[0] ?? trimmed;
+	// Handle bracketed IPv6 literal with optional port (e.g. "[::1]:8080" or "[::1]")
+	const ipv6Match = authority.match(/^\[([^\]]+)\](?::\d+)?$/);
+	if (ipv6Match) {
+		return ipv6Match[1].toLowerCase();
+	}
+	return authority.replace(/:\d+$/, "").toLowerCase();
 }
 
 export function matchScopeRule(

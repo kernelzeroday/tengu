@@ -171,7 +171,7 @@ test("TenguOrchestrator supports pause/resume/stop, writes tengu.log, and record
 import { discoverHostTools, formatHostToolsForPrompt } from "@tengu/ops";
 import { compactAgentMessages, findSkill, renderSkillPlaybook } from "../src/index.ts";
 
-test("Hosttools discovery, load_skill playbooks, and context compaction work cleanly", () => {
+test("Hosttools discovery, load_skill playbooks, and context compaction work cleanly", async () => {
 	const tools = discoverHostTools();
 	assert.ok(tools.length > 0, "Should discover host tools like node/python3/curl on PATH");
 	const summary = formatHostToolsForPrompt(tools);
@@ -198,4 +198,92 @@ test("Hosttools discovery, load_skill playbooks, and context compaction work cle
 	const lastText = (compacted[11] as { content: Array<{ text: string }> }).content[0]!.text;
 	assert.ok(firstText.includes("compacted"), "Older verbose tool output should be compacted");
 	assert.equal(lastText.length, 5000, "Recent tool output should remain verbatim");
+
+	// Compaction boundary must not leave orphaned toolResult at tail start
+	const mixed = [
+		{ role: "user" as const, content: [{ type: "text" as const, text: "start" }], timestamp: 1 },
+		...Array.from({ length: 10 }, (_, i) => ({
+			role: "toolResult" as const,
+			toolCallId: `orphan-${i}`,
+			toolName: "bash",
+			content: [{ type: "text" as const, text: `out-${i}` }],
+			isError: false,
+			timestamp: i + 2,
+		})),
+		{ role: "user" as const, content: [{ type: "text" as const, text: "latest" }], timestamp: 99 },
+	];
+	const trimmed = compactAgentMessages(mixed, { maxMessages: 6, keepRecent: 2 });
+	assert.notEqual(trimmed[1]?.role, "toolResult", "Compacted tail must not start with orphaned toolResult");
+
+	// LlmPool.withFailover retries across endpoints
+	const m1: Model<Api> = {
+		id: "m1",
+		name: "m1",
+		api: "openai-completions",
+		provider: "p1",
+		baseUrl: "http://127.0.0.1:1",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 32_000,
+		maxTokens: 2048,
+	};
+	const m2: Model<Api> = { ...m1, id: "m2", name: "m2", provider: "p2" };
+	const failoverPool = new LlmPool([
+		{ id: "ep1", model: m1 },
+		{ id: "ep2", model: m2 },
+	]);
+	const fo = await failoverPool.withFailover(async (ep) => {
+		if (ep.id === "ep1") throw new Error("ep1 down");
+		return "ok-from-ep2";
+	});
+	assert.equal(fo.endpoint.id, "ep2");
+	assert.equal(fo.result, "ok-from-ep2");
+
+	// Native PDTM tool hooks are registered in workerTools() & enforce scope guard
+	const dir2 = mkdtempSync(join(tmpdir(), "tengu-pdtm-tools-"));
+	const st2 = new SqliteTenguStore(":memory:");
+	try {
+		const t2 = st2.createTask({ name: "PDTM Scope Test" });
+		st2.addTaskScope({ taskId: t2.id, pattern: "allowed.local", kind: "domain", exclude: false, note: "" });
+		const ts = new TenguToolSet({
+			store: st2,
+			evidence: new EvidenceStore(st2, join(dir2, "ev")),
+			listeners: new ListenerManager(),
+			jobs: new JobManager(),
+			scripts: new ScriptWorkspace(join(dir2, "scripts")),
+			vulnIntel: new VulnIntelService(st2),
+			taskId: t2.id,
+			runDir: dir2,
+		});
+		const workerNames = new Set(ts.workerTools().map((t) => t.name));
+		for (const expected of [
+			"subfinder_enum",
+			"httpx_probe",
+			"naabu_scan",
+			"katana_crawl",
+			"dnsx_resolve",
+			"tlsx_probe",
+			"asnmap_lookup",
+			"cdncheck_classify",
+			"urlfinder_enum",
+			"scan_with_nuclei",
+		]) {
+			assert.ok(workerNames.has(expected), `Missing native PDTM tool: ${expected}`);
+		}
+		const sfTool = ts.workerTools().find((t) => t.name === "subfinder_enum")!;
+		const oos = await sfTool.execute("call-oos", { domain: "evil.external.com" });
+		assert.equal((oos as { isError?: boolean }).isError, true, "Out-of-scope domain must be blocked");
+
+		// Planner self-configuration tools are exposed, while intercept-rule mutation remains operator-only
+		const plannerNames = new Set(ts.plannerTools().map((t) => t.name));
+		assert.ok(plannerNames.has("configure_task"));
+		assert.ok(plannerNames.has("add_task_scope"));
+		assert.ok(plannerNames.has("insert_assets"));
+		assert.ok(plannerNames.has("list_intercept_rules"));
+		assert.ok(!plannerNames.has("configure_intercept_rule"), "Autonomous planner must not weaken intercept rules");
+	} finally {
+		st2.close();
+		rmSync(dir2, { recursive: true, force: true });
+	}
 });

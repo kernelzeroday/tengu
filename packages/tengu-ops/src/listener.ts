@@ -1,5 +1,7 @@
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { createServer as createTcpServer, type Server as TcpServer } from "node:net";
+import { createServer as createTcpServer, type Server as TcpServer, type Socket } from "node:net";
+
+const MAX_CAPTURE_BYTES = 16_384;
 
 export interface ListenerCallbackEvent {
 	id: number;
@@ -25,6 +27,7 @@ export interface ListenerInfo {
 interface ActiveListener {
 	info: ListenerInfo;
 	server: HttpServer | TcpServer;
+	sockets: Set<Socket>;
 	events: ListenerCallbackEvent[];
 }
 
@@ -47,12 +50,22 @@ export class ListenerManager {
 		}
 
 		const events: ListenerCallbackEvent[] = [];
+		const sockets = new Set<Socket>();
 		let eventSeq = 0;
 
 		if (protocol === "http") {
 			const server = createHttpServer((req, res) => {
 				const chunks: Buffer[] = [];
-				req.on("data", (c: Buffer) => chunks.push(c));
+				let captured = 0;
+				req.on("error", () => {
+					if (!res.writableEnded) res.destroy();
+				});
+				req.on("data", (c: Buffer) => {
+					if (captured >= MAX_CAPTURE_BYTES) return;
+					const remaining = MAX_CAPTURE_BYTES - captured;
+					chunks.push(c.length > remaining ? c.subarray(0, remaining) : c);
+					captured += Math.min(c.length, remaining);
+				});
 				req.on("end", () => {
 					const hdrs: Record<string, string> = {};
 					for (const [k, v] of Object.entries(req.headers)) {
@@ -66,13 +79,20 @@ export class ListenerManager {
 						method: req.method ?? "GET",
 						path: req.url ?? "/",
 						headers: hdrs,
-						payload: Buffer.concat(chunks).toString("utf8").slice(0, 16_384),
+						payload: Buffer.concat(chunks).toString("utf8").slice(0, MAX_CAPTURE_BYTES),
 						receivedAt: new Date().toISOString(),
 					});
 					if (events.length > 200) events.shift();
-					res.writeHead(200, { "content-type": "text/plain" });
-					res.end("ok");
+					if (!res.writableEnded) {
+						res.writeHead(200, { "content-type": "text/plain" });
+						res.end("ok");
+					}
 				});
+			});
+			server.on("connection", (sock) => {
+				sockets.add(sock);
+				sock.on("close", () => sockets.delete(sock));
+				sock.on("error", () => sockets.delete(sock));
 			});
 			await new Promise<void>((resolve, reject) => {
 				server.once("error", reject);
@@ -81,20 +101,33 @@ export class ListenerManager {
 			const addr = server.address();
 			const boundPort = typeof addr === "object" && addr ? addr.port : port;
 			const info: ListenerInfo = { id, protocol, host, port: boundPort, startedAt: new Date().toISOString(), eventCount: 0 };
-			this.listeners.set(id, { info, server, events });
+			this.listeners.set(id, { info, server, sockets, events });
 			return info;
 		}
 
 		const server = createTcpServer((socket) => {
+			sockets.add(socket);
 			const chunks: Buffer[] = [];
-			socket.on("data", (c: Buffer) => chunks.push(c));
+			let captured = 0;
+			socket.on("error", () => {
+				sockets.delete(socket);
+			});
+			socket.on("close", () => {
+				sockets.delete(socket);
+			});
+			socket.on("data", (c: Buffer) => {
+				if (captured >= MAX_CAPTURE_BYTES) return;
+				const remaining = MAX_CAPTURE_BYTES - captured;
+				chunks.push(c.length > remaining ? c.subarray(0, remaining) : c);
+				captured += Math.min(c.length, remaining);
+			});
 			socket.on("end", () => {
 				events.push({
 					id: ++eventSeq,
 					listenerId: id,
 					protocol: "tcp",
 					remoteAddress: socket.remoteAddress ?? "",
-					payload: Buffer.concat(chunks).toString("utf8").slice(0, 16_384),
+					payload: Buffer.concat(chunks).toString("utf8").slice(0, MAX_CAPTURE_BYTES),
 					receivedAt: new Date().toISOString(),
 				});
 				if (events.length > 200) events.shift();
@@ -107,13 +140,20 @@ export class ListenerManager {
 		const addr = server.address();
 		const boundPort = typeof addr === "object" && addr ? addr.port : port;
 		const info: ListenerInfo = { id, protocol, host, port: boundPort, startedAt: new Date().toISOString(), eventCount: 0 };
-		this.listeners.set(id, { info, server, events });
+		this.listeners.set(id, { info, server, sockets, events });
 		return info;
 	}
 
 	async stop(id: string): Promise<boolean> {
 		const active = this.listeners.get(id);
 		if (!active) return false;
+		for (const sock of active.sockets) {
+			sock.destroy();
+		}
+		active.sockets.clear();
+		if ("closeAllConnections" in active.server && typeof active.server.closeAllConnections === "function") {
+			active.server.closeAllConnections();
+		}
 		await new Promise<void>((resolve) => active.server.close(() => resolve()));
 		this.listeners.delete(id);
 		return true;

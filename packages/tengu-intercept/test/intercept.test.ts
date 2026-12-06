@@ -76,3 +76,83 @@ test("InterceptEngine three-layer rules, scope guard, and static analyzer", asyn
 		store.close();
 	}
 });
+
+test("InterceptEngine: judge allow does not bypass ask, timeoutAction=ask escalates, and tool_name uses exact match", async () => {
+	const store = new SqliteTenguStore(":memory:");
+	try {
+		const task = store.createTask({ name: "Layering Test" });
+		store.upsertInterceptRule({
+			name: "judge_tool",
+			ruleClass: "judge",
+			scope: "global",
+			taskId: null,
+			assetPattern: "",
+			target: "tool_name",
+			matchType: "string",
+			pattern: "bash",
+			action: "judge",
+			priority: 100,
+			enabled: true,
+			seedBatch: "",
+			message: "Judge bash",
+			rationale: "Check bash",
+			timeoutEnabled: true,
+			timeoutSeconds: 1,
+			timeoutAction: "ask",
+		});
+		store.upsertInterceptRule({
+			name: "ask_bash",
+			ruleClass: "ask",
+			scope: "global",
+			taskId: null,
+			assetPattern: "",
+			target: "tool_name",
+			matchType: "string",
+			pattern: "bash",
+			action: "ask",
+			priority: 90,
+			enabled: true,
+			seedBatch: "",
+			message: "Ask operator for bash",
+			rationale: "Double check",
+			timeoutEnabled: false,
+			timeoutSeconds: 0,
+			timeoutAction: "deny",
+		});
+
+		let askCount = 0;
+		const engine = new InterceptEngine({
+			store,
+			judge: async () => ({ allow: true, reason: "Judge says ok" }),
+			ask: async () => {
+				askCount++;
+				return { approved: false, decidedBy: "operator", reason: "Operator denied" };
+			},
+		});
+
+		// Judge allows, but matching ask rule must still run and deny
+		const res = await engine.evaluate({ taskId: task.id, toolName: "bash", toolArgs: { command: "ls" } });
+		assert.equal(askCount, 1);
+		assert.equal(res.allowed, false);
+
+		// tool_name="bash_helper" must NOT match exact string pattern "bash"
+		const other = await engine.evaluate({ taskId: task.id, toolName: "bash_helper", toolArgs: {} });
+		assert.equal(other.allowed, true);
+		assert.equal(askCount, 1);
+
+		// Missing judge with timeoutAction="ask" escalates to operator
+		let escalated = false;
+		const noJudgeEngine = new InterceptEngine({
+			store,
+			ask: async () => {
+				escalated = true;
+				return { approved: true, decidedBy: "operator", reason: "Escalated ok" };
+			},
+		});
+		const escRes = await noJudgeEngine.evaluate({ taskId: task.id, toolName: "bash", toolArgs: { command: "ls" } });
+		assert.equal(escalated, true);
+		assert.equal(escRes.allowed, true);
+	} finally {
+		store.close();
+	}
+});

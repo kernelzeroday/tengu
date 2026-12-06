@@ -8,6 +8,7 @@ import { exportTaskArchive, ReportGenerator, restoreTaskArchive, ScopeSentrySync
 import { SqliteTenguStore, type ApprovalRequest, type AssetKind } from "@tengu/store";
 import {
 	getBackgroundTaskStatus,
+	getStatusFilePath,
 	signalBackgroundPauseToggle,
 	startBackgroundTask,
 	stopBackgroundTask,
@@ -17,13 +18,24 @@ import { TenguSessionManager } from "./sessions.ts";
 import { startJsonRpcServer } from "./rpc.ts";
 import { startTenguTui } from "./tui.ts";
 
+const BOOLEAN_FLAGS = new Set(["bg", "json", "auto-approve", "exclude", "help", "h", "http-probe"]);
+
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
 	const positional: string[] = [];
 	const flags: Record<string, string | boolean> = {};
 	for (let i = 0; i < args.length; i++) {
 		const a = args[i];
 		if (a.startsWith("--")) {
+			const eqIdx = a.indexOf("=");
+			if (eqIdx > 2) {
+				flags[a.slice(2, eqIdx)] = a.slice(eqIdx + 1);
+				continue;
+			}
 			const key = a.slice(2);
+			if (BOOLEAN_FLAGS.has(key)) {
+				flags[key] = true;
+				continue;
+			}
 			const next = args[i + 1];
 			if (next && !next.startsWith("-")) {
 				flags[key] = next;
@@ -47,23 +59,56 @@ function parseFlags(args: string[]): { positional: string[]; flags: Record<strin
 	return { positional, flags };
 }
 
+function extractTargetsFromPrompt(prompt: string): Array<{ pattern: string; scopeKind: "url" | "cidr" | "ip" | "domain"; assetKind: AssetKind }> {
+	const seen = new Set<string>();
+	const out: Array<{ pattern: string; scopeKind: "url" | "cidr" | "ip" | "domain"; assetKind: AssetKind }> = [];
+	const push = (pattern: string, scopeKind: "url" | "cidr" | "ip" | "domain", assetKind: AssetKind) => {
+		const norm = pattern.replace(/[),.;:!?'"]+$/, "").trim();
+		if (!norm) return;
+		const key = `${scopeKind}:${norm.toLowerCase()}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		out.push({ pattern: norm, scopeKind, assetKind });
+	};
+	for (const m of prompt.matchAll(/https?:\/\/[^\s<>"'`]+/gi)) {
+		push(m[0], "url", "site");
+	}
+	for (const m of prompt.matchAll(/\b(?:\d{1,3}\.){3}\d{1,3}\/(?:[0-9]|[12][0-9]|3[0-2])\b/g)) {
+		push(m[0], "cidr", "cidr");
+	}
+	for (const m of prompt.matchAll(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g)) {
+		const ip = m[0];
+		if (out.some((x) => x.pattern.includes(ip))) continue;
+		push(ip, "ip", "ip");
+	}
+	return out;
+}
+
+function requireIntArg(raw: string | undefined, label: string): number {
+	const n = Number(raw);
+	if (!raw || !Number.isInteger(n) || n <= 0) {
+		throw new Error(`Invalid or missing ${label}: expected positive integer, got "${raw ?? ""}"`);
+	}
+	return n;
+}
+
 function printHelp(): void {
 	console.log(`Tengu — AI Autonomous Penetration Testing Platform (Pi Core)
 
 Usage:
   tengu [tui] [--resume [id]] [--db path] [--task id] [--provider p] [--model m]
-  tengu -p "<prompt>" [--target host] [--scope s1,s2] [--rounds N] [--max-workers N] [--out dir] [--bg] [--json] [--auto-approve]
+  tengu -p "<prompt>" [--task id] [--target host] [--scope s1,s2] [--rounds N] [--max-workers N] [--max-turns N] [--out dir] [--bg] [--json] [--auto-approve]
   tengu sessions                                  List saved persistent JSONL sessions
   tengu model                                     Show active Pi model & configured providers
   tengu rpc [--db path]                           Start headless JSON-RPC 2.0 server on stdio
   tengu task create <name> [--desc text]          Create a new pentest task
   tengu task list                                 List all tasks
   tengu task overview <taskId>                    Print dual-graph overview JSON
-  tengu task start <taskId> [--rounds N]          Start detached background daemon (survives TUI close)
+  tengu task start <taskId> [--rounds N] [--max-workers N] [--max-turns N]  Start detached background daemon (survives TUI close)
   tengu task status <taskId>                      Show live worker/token status of a running task
   tengu task pause <taskId>                       Pause or resume a running background task
   tengu task stop <taskId>                        Stop a running background task
-  tengu task run <taskId> [--rounds N]            Run autonomous Planner/Worker engagement in foreground
+  tengu task run <taskId> [--rounds N] [--max-workers N] [--max-turns N]    Run autonomous Planner/Worker engagement in foreground
   tengu scope add <taskId> <pattern> [--kind domain|cidr|ip|url|regex] [--exclude]
   tengu assets add <taskId> <kind> <value>        Insert an asset into the Asset Graph
   tengu assets list [--task id] [--query dsl]     List assets (supports Asset DSL)
@@ -78,7 +123,7 @@ Usage:
   tengu sync scopesentry --url <url> --key <key> --project <id> [--task id]
   tengu logs [--lines N]                          Tail ~/.tengu/tengu.log
   tengu skills list                               List all 23 built-in security skills
-  tengu vuln search <query> | sync-kev            Search local vuln intel or sync CISA KEV
+  tengu vuln search <query> | sync-kev | sync-nvd | sync-ghsa  Search local vuln intel or sync feeds
 `);
 }
 
@@ -140,21 +185,54 @@ async function main(): Promise<void> {
 			const targetRaw = typeof flags.target === "string" ? flags.target.trim() : "";
 			const scopeRaw = typeof flags.scope === "string" ? flags.scope : targetRaw;
 			const taskName = typeof flags.name === "string" ? flags.name : (targetRaw ? `Headless Pentest (${targetRaw})` : printPrompt.slice(0, 60));
-			const maxWorkers = typeof flags["max-workers"] === "string" ? Number(flags["max-workers"]) : 3;
-			const maxTurns = typeof flags["max-turns"] === "string" ? Number(flags["max-turns"]) : 18;
-			const maxRounds = typeof flags.rounds === "string" ? Number(flags.rounds) : 3;
-			const task = store.createTask({ name: taskName, description: printPrompt, maxWorkers, maxTurns });
+			const hasWorkersFlag = typeof flags["max-workers"] === "string";
+			const hasTurnsFlag = typeof flags["max-turns"] === "string";
+			const maxWorkers = hasWorkersFlag ? Number(flags["max-workers"]) : 3; // Pojun defaultWorkers = 3
+			const maxTurns = hasTurnsFlag ? Number(flags["max-turns"]) : 0; // Pojun default max_turns = 0 (unlimited; 600s wall-clock per intent)
+			const maxRounds = typeof flags.rounds === "string" ? Number(flags.rounds) : 6;
+			const existingTaskId = typeof flags.task === "string" ? requireIntArg(flags.task, "--task") : null;
+			const existingTask = existingTaskId != null ? store.getTask(existingTaskId) : null;
+			if (existingTaskId != null && !existingTask) {
+				throw new Error(`Task #${existingTaskId} not found`);
+			}
+			const task = existingTask
+				? (hasWorkersFlag || hasTurnsFlag
+						? (store.updateTaskConfig(existingTask.id, {
+								...(hasWorkersFlag ? { maxWorkers } : {}),
+								...(hasTurnsFlag ? { maxTurns } : {}),
+							}) ?? existingTask)
+						: existingTask)
+				: store.createTask({ name: taskName, description: printPrompt, maxWorkers, maxTurns });
 
-			// Seed strict scope rules from --scope / --target
-			for (const item of scopeRaw.split(",").map((x) => x.trim()).filter(Boolean)) {
-				const kind = /^https?:\/\//i.test(item)
-					? "url"
-					: /^\d+\.\d+\.\d+\.\d+\/\d+$/.test(item)
-						? "cidr"
-						: /^\d+\.\d+\.\d+\.\d+$/.test(item)
-							? "ip"
-							: "domain";
-				store.addTaskScope({ taskId: task.id, pattern: item, kind, exclude: false, note: "headless -p scope" });
+			// Seed strict scope rules from --scope / --target, or auto-extract from plain -p prompt
+			const explicitScope = scopeRaw.split(",").map((x) => x.trim()).filter(Boolean);
+			if (explicitScope.length > 0) {
+				for (const item of explicitScope) {
+					const kind = /^https?:\/\//i.test(item)
+						? "url"
+						: /^\d+\.\d+\.\d+\.\d+\/\d+$/.test(item)
+							? "cidr"
+							: /^\d+\.\d+\.\d+\.\d+$/.test(item)
+								? "ip"
+								: "domain";
+					store.addTaskScope({ taskId: task.id, pattern: item, kind, exclude: false, note: "headless -p scope" });
+				}
+			} else if (!existingTask) {
+				const inferred = extractTargetsFromPrompt(printPrompt);
+				for (const inf of inferred) {
+					store.addTaskScope({ taskId: task.id, pattern: inf.pattern, kind: inf.scopeKind, exclude: false, note: "auto-extracted from -p prompt" });
+				}
+				if (inferred.length > 0) {
+					store.upsertAssets(
+						inferred.map((inf) => ({
+							taskId: task.id,
+							kind: inf.assetKind,
+							value: inf.pattern,
+							label: inf.pattern,
+							source: "headless_auto",
+						})),
+					);
+				}
 			}
 			if (targetRaw) {
 				const assetKind: AssetKind = /^https?:\/\//i.test(targetRaw) ? "site" : /^\d+\.\d+\.\d+\.\d+$/.test(targetRaw) ? "ip" : "domain";
@@ -162,8 +240,8 @@ async function main(): Promise<void> {
 			}
 			store.addExplorationNode({
 				taskId: task.id,
-				kind: "goal",
-				state: "pending",
+				kind: existingTask ? "hint" : "goal",
+				state: existingTask ? "open" : "pending",
 				summary: printPrompt,
 			});
 
@@ -175,12 +253,13 @@ async function main(): Promise<void> {
 					maxRounds,
 					provider: typeof flags.provider === "string" ? flags.provider : undefined,
 					model: typeof flags.model === "string" ? flags.model : undefined,
+					autoApprove: Boolean(flags["auto-approve"]),
 				});
 				console.log(JSON.stringify({ mode: "background", taskId: task.id, dbPath, logFile: join(tenguHome, "tengu.log"), ...started }, null, 2));
 				return;
 			}
 
-			const statusFile = join(tenguHome, "runs", `run-${task.id}.status.json`);
+			const statusFile = getStatusFilePath(tenguHome, task.id);
 			const startedAt = Date.now();
 			const stopHandler = () => {
 				console.error(`[tengu -p] Signal received, stopping task #${task.id}...`);
@@ -318,10 +397,16 @@ async function main(): Promise<void> {
 				} else if (sub === "list") {
 					console.log(JSON.stringify(store.listTasks(), null, 2));
 				} else if (sub === "overview") {
-					console.log(JSON.stringify(store.getGraphOverview(Number(rest[0])), null, 2));
+					console.log(JSON.stringify(store.getGraphOverview(requireIntArg(rest[0], "taskId")), null, 2));
 				} else if (sub === "start") {
-					const taskId = Number(rest[0]);
+					const taskId = requireIntArg(rest[0], "taskId");
 					const maxRounds = typeof flags.rounds === "string" ? Number(flags.rounds) : undefined;
+					if (typeof flags["max-workers"] === "string" || typeof flags["max-turns"] === "string") {
+						store.updateTaskConfig(taskId, {
+							...(typeof flags["max-workers"] === "string" ? { maxWorkers: Number(flags["max-workers"]) } : {}),
+							...(typeof flags["max-turns"] === "string" ? { maxTurns: Number(flags["max-turns"]) } : {}),
+						});
+					}
 					const started = startBackgroundTask({
 						tenguHome,
 						dbPath,
@@ -329,32 +414,46 @@ async function main(): Promise<void> {
 						maxRounds,
 						provider: typeof flags.provider === "string" ? flags.provider : undefined,
 						model: typeof flags.model === "string" ? flags.model : undefined,
+						autoApprove: Boolean(flags["auto-approve"]),
 					});
 					console.log(JSON.stringify({ started: true, taskId, ...started }, null, 2));
 				} else if (sub === "status") {
-					const taskId = Number(rest[0]);
+					const taskId = requireIntArg(rest[0], "taskId");
 					const bg = getBackgroundTaskStatus(tenguHome, taskId);
 					console.log(JSON.stringify({ task: store.getTask(taskId), daemon: bg }, null, 2));
 				} else if (sub === "pause") {
-					const taskId = Number(rest[0]);
+					const taskId = requireIntArg(rest[0], "taskId");
 					console.log(JSON.stringify({ taskId, signaled: signalBackgroundPauseToggle(tenguHome, taskId) }));
 				} else if (sub === "stop") {
-					const taskId = Number(rest[0]);
+					const taskId = requireIntArg(rest[0], "taskId");
 					console.log(JSON.stringify({ taskId, stopped: stopBackgroundTask(tenguHome, taskId) }));
 				} else if (sub === "run") {
-					const taskId = Number(rest[0]);
+					const taskId = requireIntArg(rest[0], "taskId");
 					const maxRounds = typeof flags.rounds === "string" ? Number(flags.rounds) : undefined;
-					process.on("SIGUSR1", () => {
+					if (typeof flags["max-workers"] === "string" || typeof flags["max-turns"] === "string") {
+						store.updateTaskConfig(taskId, {
+							...(typeof flags["max-workers"] === "string" ? { maxWorkers: Number(flags["max-workers"]) } : {}),
+							...(typeof flags["max-turns"] === "string" ? { maxTurns: Number(flags["max-turns"]) } : {}),
+						});
+					}
+					const handlePause = () => {
 						if (orchestrator.isPaused(taskId)) orchestrator.resumeTask(taskId);
 						else orchestrator.pauseTask(taskId);
-					});
+					};
 					const handleStop = () => {
 						orchestrator.stopTask(taskId);
 					};
+					process.on("SIGUSR1", handlePause);
 					process.on("SIGTERM", handleStop);
 					process.on("SIGINT", handleStop);
-					const result = await orchestrator.runTask(taskId, { maxRounds });
-					console.log(JSON.stringify(result, null, 2));
+					try {
+						const result = await orchestrator.runTask(taskId, { maxRounds });
+						console.log(JSON.stringify(result, null, 2));
+					} finally {
+						process.off("SIGUSR1", handlePause);
+						process.off("SIGTERM", handleStop);
+						process.off("SIGINT", handleStop);
+					}
 				} else {
 					printHelp();
 				}

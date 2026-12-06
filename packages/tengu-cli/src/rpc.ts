@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline";
 import { loadSkills, type TenguOrchestrator } from "@tengu/engine";
-import { ReportGenerator, type ReportFormat } from "@tengu/ops";
+import { exportTaskArchive, ReportGenerator, type ReportFormat, validateTaskArchive } from "@tengu/ops";
 import type { AssetKind, TenguStore } from "@tengu/store";
 
 export interface JsonRpcRequest {
@@ -15,6 +15,14 @@ export interface JsonRpcResponse {
 	id: string | number | null;
 	result?: unknown;
 	error?: { code: number; message: string };
+}
+
+class RpcError extends Error {
+	readonly code: number;
+	constructor(code: number, message: string) {
+		super(message);
+		this.code = code;
+	}
 }
 
 export class TenguRpcHandler {
@@ -35,10 +43,11 @@ export class TenguRpcHandler {
 			const result = await this.dispatch(req.method, p);
 			return { jsonrpc: "2.0", id, result };
 		} catch (err) {
+			const code = err instanceof RpcError ? err.code : -32000;
 			return {
 				jsonrpc: "2.0",
 				id,
-				error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+				error: { code, message: err instanceof Error ? err.message : String(err) },
 			};
 		}
 	}
@@ -64,6 +73,23 @@ export class TenguRpcHandler {
 				if (!this.orchestrator) throw new Error("Orchestrator not configured (provide an LLM model/API key)");
 				return await this.orchestrator.runTask(Number(p.taskId), { maxRounds: p.maxRounds });
 			}
+			case "task.pause": {
+				if (!this.orchestrator) throw new Error("Orchestrator not configured");
+				return { paused: this.orchestrator.pauseTask(Number(p.taskId)) };
+			}
+			case "task.resume": {
+				if (!this.orchestrator) throw new Error("Orchestrator not configured");
+				return { resumed: this.orchestrator.resumeTask(Number(p.taskId)) };
+			}
+			case "task.stop": {
+				if (!this.orchestrator) throw new Error("Orchestrator not configured");
+				return { stopped: this.orchestrator.stopTask(Number(p.taskId)) };
+			}
+			case "task.status":
+				return {
+					task: this.store.getTask(Number(p.taskId)),
+					live: this.orchestrator?.getLiveStatus(Number(p.taskId)) ?? null,
+				};
 			case "scope.add":
 				return this.store.addTaskScope({
 					taskId: Number(p.taskId),
@@ -102,6 +128,21 @@ export class TenguRpcHandler {
 				if (!this.orchestrator) throw new Error("Orchestrator not configured");
 				return await this.orchestrator.retestFinding(Number(p.taskId), Number(p.findingId));
 			}
+			case "evidence.list":
+				return { artifacts: this.store.listArtifacts(Number(p.taskId)) };
+			case "traffic.list":
+				return {
+					traffic: this.store.listTrafficRecords({
+						taskId: Number(p.taskId),
+						limit: p.limit != null ? Number(p.limit) : 100,
+					}),
+				};
+			case "usage.breakdown":
+				return this.store.getTaskUsageBreakdown(Number(p.taskId));
+			case "archive.export":
+				return exportTaskArchive(this.store, Number(p.taskId));
+			case "archive.validate":
+				return validateTaskArchive(p.archive);
 			case "intercept.rules":
 				return { rules: this.store.listInterceptRules({ taskId: p.taskId }) };
 			case "intercept.approvals":
@@ -113,17 +154,40 @@ export class TenguRpcHandler {
 					String(p.decidedBy ?? "rpc_operator"),
 					String(p.reason ?? ""),
 				);
-			case "report.generate":
+			case "report.generate": {
+				const fmt = (p.format ?? "markdown") as ReportFormat;
+				if (fmt === "docx") {
+					return {
+						format: "docx",
+						encoding: "base64",
+						content: this.reports.generateDocx(Number(p.taskId), p.sanitize !== false).toString("base64"),
+					};
+				}
 				return {
-					format: (p.format ?? "markdown") as ReportFormat,
-					content: this.reports.generate(Number(p.taskId), (p.format ?? "markdown") as ReportFormat, p.sanitize !== false),
+					format: fmt,
+					content: this.reports.generate(Number(p.taskId), fmt, p.sanitize !== false),
 				};
+			}
+			case "report.finding": {
+				const fmt = (p.format ?? "markdown") as ReportFormat;
+				if (fmt === "docx") {
+					return {
+						format: "docx",
+						encoding: "base64",
+						content: this.reports.generateFindingDocx(Number(p.findingId), p.sanitize !== false).toString("base64"),
+					};
+				}
+				return {
+					format: fmt,
+					content: this.reports.generateFinding(Number(p.findingId), fmt, p.sanitize !== false),
+				};
+			}
 			case "skills.list":
 				return { skills: loadSkills(p.customDir) };
 			case "vulnintel.search":
 				return { results: this.store.searchVulnIntel(String(p.query ?? ""), p.limit ?? 20) };
 			default:
-				throw new Error(`Unknown RPC method: ${method}`);
+				throw new RpcError(-32601, `Unknown RPC method: ${method}`);
 		}
 	}
 }
@@ -144,7 +208,19 @@ export function startJsonRpcServer(store: TenguStore, orchestrator?: TenguOrches
 				return;
 			}
 			const resp = await handler.handle(req);
-			process.stdout.write(`${JSON.stringify(resp)}\n`);
+			// JSON-RPC 2.0: do not send response for notifications (when id is omitted)
+			if (req.id !== undefined) {
+				process.stdout.write(`${JSON.stringify(resp)}\n`);
+			}
+		});
+	});
+	rl.on("close", () => {
+		queue.finally(() => {
+			try {
+				store.close();
+			} catch {
+				// ignore
+			}
 		});
 	});
 }

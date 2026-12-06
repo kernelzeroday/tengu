@@ -306,6 +306,66 @@ test("EvidenceStore distinguishes readable/corrupt/missing and NotificationDispa
 			taskId: task.id,
 		});
 		assert.equal(filtered.length, 0);
+
+		// SSRF validation: always blocks metadata/link-local & non-http schemes; strict mode blocks loopback
+		const { validateNotificationUrl, AssetEnricher } = await import("../src/index.ts");
+		assert.throws(() => validateNotificationUrl("http://169.254.169.254/latest/meta-data"), /link-local\/metadata/);
+		assert.throws(() => validateNotificationUrl("file:///etc/passwd"), /Unsupported notification URL scheme/);
+		assert.throws(
+			() => validateNotificationUrl(`http://127.0.0.1:${port}/ok`, { allowPrivateNetwork: false }),
+			/private\/loopback/,
+		);
+
+		// HTTP auto-probe enrichment discovers reachable site metadata
+		const enricher = new AssetEnricher(store, { httpProbe: true, httpTimeoutMs: 3000 });
+		const [siteAsset] = store.upsertAssets([{ taskId: task.id, kind: "site", value: `http://127.0.0.1:${port}/ok` }]);
+		const enriched = await enricher.enrichAsset(siteAsset!);
+		assert.equal(enriched.httpProbes.length, 1);
+		assert.equal(enriched.httpProbes[0]!.reachable, true);
+		assert.equal(enriched.httpProbes[0]!.status, 200);
+
+		// PDTM native runners: binary resolution priority, flag-injection guard, JSONL parsing & scope-filtered persistence
+		const { resolvePdtmBinary, runSubfinder, runHttpx, runKatana, validatePdtmArg } = await import("../src/index.ts");
+		assert.throws(() => validatePdtmArg("-exec", "target"), /must not start with '-'/);
+
+		const fakePdtmDir = join(dir, "fake-pdtm");
+		const fakeSubfinder = join(fakePdtmDir, "subfinder");
+		const fakeHttpx = join(fakePdtmDir, "httpx");
+		const fakeKatana = join(fakePdtmDir, "katana");
+		const { chmodSync, mkdirSync } = await import("node:fs");
+		mkdirSync(fakePdtmDir, { recursive: true });
+		writeFileSync(
+			fakeSubfinder,
+			`#!/usr/bin/env bash\necho '{"host":"api.target.local","source":"crtsh"}'\necho '{"host":"evil.outside.com","source":"crtsh"}'\n`,
+		);
+		writeFileSync(
+			fakeHttpx,
+			`#!/usr/bin/env bash\necho '{"url":"https://api.target.local","status_code":200,"title":"API","webserver":"nginx","tech":["Node.js"]}'\n`,
+		);
+		writeFileSync(
+			fakeKatana,
+			`#!/usr/bin/env bash\necho '{"request":{"endpoint":"https://api.target.local/v1/users","method":"GET","tag":"script"},"response":{"status_code":200}}'\necho '{"request":{"endpoint":"https://cdn.thirdparty.net/app.js","method":"GET"},"response":{"status_code":200}}'\n`,
+		);
+		chmodSync(fakeSubfinder, 0o755);
+		chmodSync(fakeHttpx, 0o755);
+		chmodSync(fakeKatana, 0o755);
+
+		assert.equal(resolvePdtmBinary("subfinder", "/usr/bin", fakePdtmDir), fakeSubfinder);
+
+		store.addTaskScope({ taskId: task.id, pattern: "target.local", kind: "domain", exclude: false, note: "" });
+		const sf = await runSubfinder({ domain: "target.local", store, taskId: task.id, binaryOverride: fakeSubfinder });
+		assert.equal(sf.available, true);
+		assert.equal(sf.records.length, 2);
+		assert.equal(sf.persistedAssets, 1, "Out-of-scope subdomain must be filtered out of Asset Graph");
+
+		const hx = await runHttpx({ targets: ["api.target.local"], store, taskId: task.id, binaryOverride: fakeHttpx });
+		assert.equal(hx.available, true);
+		assert.equal(hx.persistedAssets, 1);
+		assert.deepEqual(hx.records[0]?.tech, ["Node.js"]);
+
+		const kt = await runKatana({ url: "https://api.target.local", store, taskId: task.id, binaryOverride: fakeKatana });
+		assert.equal(kt.available, true);
+		assert.equal(kt.persistedAssets, 1, "Third-party crawled endpoint must not leak into Asset Graph");
 	} finally {
 		await new Promise<void>((r) => server.close(() => r()));
 		store.close();
