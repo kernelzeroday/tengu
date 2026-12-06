@@ -178,6 +178,17 @@ export class TenguOrchestrator {
 		return join(dirname(this.workspaceDir), `run-${taskId}.status.json`);
 	}
 
+	/**
+	 * Per-engagement log file — isolates each run's trace into its own file so
+	 * `tengu logs` shows the runs separately (and does not mix them in one log).
+	 * The engine writes one line per emitted event here, not to the shared
+	 * `logFilePath` fallback (which is only used for events before a task is
+	 * resolved).
+	 */
+	public getTaskLogPath(taskId: number): string {
+		return join(dirname(this.workspaceDir), "runs", `task-${taskId}.tengu.log`);
+	}
+
 	public getLiveStatus(taskId: number): LiveTaskStatusSnapshot | null {
 		const ctrl = this.taskControls.get(taskId);
 		if (!ctrl) return null;
@@ -284,10 +295,11 @@ export class TenguOrchestrator {
 		this.extraTools = tools;
 	}
 
-	private appendLogFile(line: string): void {
+	private appendLogFile(line: string, taskId?: number): void {
+		const target = taskId != null ? this.getTaskLogPath(taskId) : this.logFilePath;
 		try {
-			mkdirSync(dirname(this.logFilePath), { recursive: true });
-			appendFileSync(this.logFilePath, `${line}\n`, "utf8");
+			mkdirSync(dirname(target), { recursive: true });
+			appendFileSync(target, `${line}\n`, "utf8");
 		} catch {
 			// Best-effort file logging
 		}
@@ -301,7 +313,7 @@ export class TenguOrchestrator {
 	): void {
 		const timestamp = new Date().toISOString();
 		const intentTag = extra?.intentId != null ? ` intent=#${extra.intentId}` : "";
-		this.appendLogFile(`${timestamp} [task=#${taskId}${intentTag}] [${type}] ${maskSecrets(message)}`);
+		this.appendLogFile(`${timestamp} [task=#${taskId}${intentTag}] [${type}] ${maskSecrets(message)}`, taskId);
 		this.onEvent?.({
 			type,
 			taskId,

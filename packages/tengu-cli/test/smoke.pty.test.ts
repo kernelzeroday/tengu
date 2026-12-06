@@ -63,6 +63,44 @@ test("Smoke: real PTY TUI renders alt-screen, handles /help, Esc, Tab, Kitty Shi
 	}
 });
 
+test("Smoke: logs TUI wraps long lines across multi rows instead of truncating", () => {
+	const tmp = createTempDir("tengu-smoke-logs-wrap-");
+	try {
+		const logDir = join(tmp.dir, ".tengu");
+		mkdirSync(logDir, { recursive: true });
+		const longLine = "2026-12-06T18:00:00Z [task_started] this is a deliberately long log line that should wrap across multiple rows instead of being truncated with an ellipsis";
+		writeFileSync(join(logDir, "tengu.log"), `${longLine}\n`);
+		const spec = {
+			argv: [process.execPath, CLI_BIN, "logs"],
+			env: {
+				HOME: tmp.dir,
+				TENGU_HOME: logDir,
+				TERM: "xterm-256color",
+			},
+			cols: 100,
+			rows: 30,
+			timeout: 6,
+			steps: [
+				{ op: "wait_for", text: "TENGU LOGS", timeout: 5 },
+				{ op: "send", data: "q", afterMs: 400 },
+			],
+		};
+		const raw = execFileSync("python3", [PTY_DRIVER], {
+			input: JSON.stringify(spec),
+			encoding: "utf8",
+			timeout: 15_000,
+		});
+		const result = JSON.parse(raw) as { output: string; stepErrors: string[] };
+		// Strip ANSI escapes before matching
+		const plain = result.output.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
+		assert.deepEqual(result.stepErrors, [], `PTY step errors: ${result.stepErrors.join("; ")}`);
+		assert.ok(plain.includes("deliberately"), "wrapped line second half should appear on a continuation row");
+		assert.ok(plain.includes("ellipsis") || !/…/.test(plain), "body rows must not be truncated with an ellipsis");
+	} finally {
+		tmp.cleanup();
+	}
+});
+
 test("Smoke: logs TUI exits cleanly on q (stdin must not keep the process alive)", () => {
 	const tmp = createTempDir("tengu-smoke-logs-pty-");
 	try {

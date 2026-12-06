@@ -101,6 +101,7 @@ test("TenguOrchestrator supports pause/resume/stop, writes tengu.log, and record
 	const store = new SqliteTenguStore(":memory:");
 	try {
 		const task = store.createTask({ name: "Pause Resume Test", maxTurns: 3 });
+		const expectedLog = join(dir, "runs", `task-${task.id}.tengu.log`);
 		const model = {
 			id: "mock-model",
 			name: "Mock Model",
@@ -115,13 +116,11 @@ test("TenguOrchestrator supports pause/resume/stop, writes tengu.log, and record
 		};
 		const pool = new LlmPool([{ id: "mock/1", model, apiKey: "k" }], store);
 		let calls = 0;
-		const logFile = join(dir, "tengu.log");
 		const orch = new TenguOrchestrator({
 			store,
 			intercept: new InterceptEngine({ store }),
 			pool,
 			workspaceDir: join(dir, "workspace"),
-			logFilePath: logFile,
 			streamFn: () => {
 				calls++;
 				const stream = createAssistantMessageEventStream();
@@ -158,8 +157,8 @@ test("TenguOrchestrator supports pause/resume/stop, writes tengu.log, and record
 		// Verify token usage recorded & log file written
 		const totals = store.getTaskTokenTotals(task.id);
 		assert.ok(totals.totalTokens >= 150, `Expected >= 150 tokens, got ${totals.totalTokens}`);
-		assert.equal(existsSync(logFile), true);
-		const logText = readFileSync(logFile, "utf8");
+		assert.equal(existsSync(expectedLog), true);
+		const logText = readFileSync(expectedLog, "utf8");
 		assert.ok(logText.includes("[task_paused]"));
 		assert.ok(logText.includes("[task_resumed]"));
 	} finally {

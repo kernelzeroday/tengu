@@ -57,7 +57,7 @@ function makeLabel(filePath: string, tenguHome: string): string {
 	if (filePath === join(tenguHome, "tengu.log")) return "~/.tengu/tengu.log";
 	const runsDir = join(tenguHome, "runs");
 	if (filePath.startsWith(runsDir + "/")) {
-		return filePath.slice(runsDir.length + 1).replace(/\/tengu\.log$/, "");
+		return filePath.slice(runsDir.length + 1).replace(/\.tengu\.log$/, "");
 	}
 	if (filePath.startsWith("/tmp/")) {
 		return filePath.slice(5).replace(/\/tengu\.log$/, "");
@@ -132,6 +132,41 @@ function truncateAnsiSafe(plain: string, maxCols: number): string {
 		w += cw;
 	}
 	return `${out}…`;
+}
+
+/**
+ * Wrap a raw log line into display rows of at most maxCols visible columns.
+ * Prefers breaking at whitespace; hard-breaks otherwise. Empty source lines
+ * render as a single blank row.
+ */
+function wrapLogLine(raw: string, maxCols: number): string[] {
+	if (maxCols <= 0) return [""];
+	const text = raw.replace(/\r/g, "");
+	if (!text) return [""];
+	if (visibleWidth(text) <= maxCols) return [text];
+
+	const lines: string[] = [];
+	let remaining = text;
+	let guard = 0;
+	while (visibleWidth(remaining) > maxCols && guard++ < 512) {
+		let used = 0;
+		let hardEnd = 0; // index just past the last char that fits
+		let lastSpaceEnd = -1; // index just past the last whitespace char that fits
+		for (let i = 0; i < remaining.length; i++) {
+			const ch = remaining[i]!;
+			const cw = visibleWidth(ch);
+			if (used + cw > maxCols) break;
+			used += cw;
+			hardEnd = i + 1;
+			if (/\s/.test(ch)) lastSpaceEnd = i + 1;
+		}
+		// Prefer the last whitespace break that fits; fall back to a hard break.
+		const breakAt = lastSpaceEnd > 0 && lastSpaceEnd <= hardEnd ? lastSpaceEnd : hardEnd;
+		lines.push(remaining.slice(0, breakAt).trimEnd());
+		remaining = remaining.slice(breakAt).trimStart();
+	}
+	if (remaining) lines.push(remaining);
+	return lines;
 }
 
 function padRight(text: string, width: number): string {
@@ -246,7 +281,8 @@ export async function startTenguLogsTui(opts: LogsTuiOptions): Promise<void> {
 			const mainW = sidebarW > 0 ? cols - sidebarW - 1 : cols;
 			const bodyRows = rows - 2; // 1 header + 1 footer
 
-			const maxScroll = Math.max(0, filteredLines.length - bodyRows);
+			const displayRows = buildDisplayRows(mainW);
+			const maxScroll = Math.max(0, displayRows.length - bodyRows);
 			if (follow) {
 				scrollTop = maxScroll;
 			} else {
@@ -294,7 +330,7 @@ export async function startTenguLogsTui(opts: LogsTuiOptions): Promise<void> {
 						}
 					}
 				}
-				const logLineRaw = filteredLines[scrollTop + r] ?? "";
+				const logLineRaw = displayRows[scrollTop + r] ?? "";
 				const rightPart = padRight(colorizeLogLine(logLineRaw, mainW), mainW);
 				outLines.push(sidebarW > 0 ? `${leftPart}${ANSI.dim}│${ANSI.reset}${rightPart}` : rightPart);
 			}
@@ -343,10 +379,22 @@ export async function startTenguLogsTui(opts: LogsTuiOptions): Promise<void> {
 			render();
 		};
 
+		const computeMainW = (): number => {
+			const cols = Math.max(40, stdout.columns || 120);
+			const sidebarW = showSidebar && cols >= 72 ? Math.min(34, Math.floor(cols * 0.3)) : 0;
+			return sidebarW > 0 ? cols - sidebarW - 1 : cols;
+		};
+		const buildDisplayRows = (mainW: number): string[] => {
+			const rows: string[] = [];
+			for (const line of filteredLines) {
+				rows.push(...wrapLogLine(line, mainW));
+			}
+			return rows;
+		};
 		const scrollBy = (delta: number) => {
 			const rows = Math.max(12, stdout.rows || 32);
 			const bodyRows = rows - 2;
-			const maxScroll = Math.max(0, filteredLines.length - bodyRows);
+			const maxScroll = Math.max(0, buildDisplayRows(computeMainW()).length - bodyRows);
 			if (delta < 0) follow = false;
 			scrollTop = Math.max(0, Math.min(maxScroll, scrollTop + delta));
 			if (scrollTop >= maxScroll && delta > 0) follow = true;
