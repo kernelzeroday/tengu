@@ -846,12 +846,32 @@ export class TenguOrchestrator {
 					covered: allCoreDims.filter((d) => coveredDims.has(d)),
 					untouched: allCoreDims.filter((d) => !coveredDims.has(d)),
 				};
+				const allTaskAssets = this.store.listAssets({ taskId });
+				const hostCovMap = new Map<string, { total: number; tested: number; untested: number }>();
+				for (const a of allTaskAssets) {
+					let host = "";
+					if (/^https?:\/\//i.test(a.value)) {
+						try {
+							host = new URL(a.value).host;
+						} catch {
+							// ignore
+						}
+					}
+					if (!host) continue;
+					const cur = hostCovMap.get(host) ?? { total: 0, tested: 0, untested: 0 };
+					cur.total++;
+					if (a.tested) cur.tested++;
+					else cur.untested++;
+					hostCovMap.set(host, cur);
+				}
+				const coverageByHost = hostCovMap.size > 1 ? Object.fromEntries(hostCovMap.entries()) : undefined;
 				const maxQueue = 8; // Pojun default: defaultIntentQueueLimit = 8
 				const pacingBlock = renderPacingGuidance(maxQueue, freshTask.maxWorkers, openList.length + runningList.length);
 				const hygieneBlock = renderBacklogHygiene(this.store, taskId, 15);
 				const compactOverview = JSON.stringify(
 					{
 						coverage: ov.coverage,
+						...(coverageByHost ? { coverageByHost } : {}),
 						matrixCoverage,
 						goals: ov.goals.map((g) => ({ id: g.id, state: g.state, summary: g.summary })),
 						constraints: ov.constraints,

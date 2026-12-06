@@ -50,12 +50,18 @@ export async function waitForHttp(url: string, timeoutMs = 90_000): Promise<void
 export function scoreFindingsAgainstChecklist(
 	summary: any,
 	checklist: Array<{ id: string; name: string; category: string; difficulty?: number; keywords: string[] }>,
+	targetHostFilter?: string,
 ): BenchOracleResult {
+	const hostNeedle = targetHostFilter ? targetHostFilter.toLowerCase().trim() : "";
 	const findings = (Array.isArray(summary?.findings) ? summary.findings : []).filter((f: any) => {
 		const sev = String(f.severity ?? "info").toLowerCase();
 		if (sev === "info") return false;
 		const text = `${f.title ?? ""} ${f.summary ?? ""}`.toLowerCase();
 		if (/\b(not verified|inconclusive|absent|blocked)\b/.test(text)) return false;
+		if (hostNeedle) {
+			const full = `${f.title ?? ""} ${f.summary ?? ""} ${f.description ?? ""} ${f.reproduction ?? ""} ${f.evidence ?? ""}`.toLowerCase();
+			if (!full.includes(hostNeedle)) return false;
+		}
 		return true;
 	});
 	const corpus = findings.map((f: any) =>

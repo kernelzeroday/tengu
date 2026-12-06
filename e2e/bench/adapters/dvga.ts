@@ -37,7 +37,7 @@ export const dvgaAdapter: BenchAdapter = {
 			},
 		};
 	},
-	async queryOracle(_instance, summary) {
-		return scoreFindingsAgainstChecklist(summary, DVGA_CHECKLIST);
+	async queryOracle(instance, summary) {
+		return scoreFindingsAgainstChecklist(summary, DVGA_CHECKLIST, instance.targetHost);
 	},
 };

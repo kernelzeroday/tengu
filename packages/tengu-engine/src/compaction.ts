@@ -47,10 +47,31 @@ export function compactAgentMessages(
 		working = [...head, ...tail];
 	}
 
+	const SNAPSHOT_TOOLS = new Set(["graph_overview", "list_assets", "list_untested_assets", "list_facts", "list_findings"]);
+	const latestSnapshotIdx = new Map<string, number>();
+	for (let i = 0; i < working.length; i++) {
+		const m = working[i]!;
+		if (m.role === "toolResult" && "toolName" in m && typeof m.toolName === "string" && SNAPSHOT_TOOLS.has(m.toolName)) {
+			latestSnapshotIdx.set(m.toolName, i);
+		}
+	}
+
 	const cutoff = Math.max(0, working.length - keepRecent);
 	const keepOldLen = Math.floor(maxOldChars * 0.6);
 	return working.map((msg, idx) => {
 		if (msg.role === "toolResult" && "content" in msg && Array.isArray(msg.content)) {
+			const toolName = "toolName" in msg && typeof msg.toolName === "string" ? msg.toolName : "";
+			const isSupersededSnapshot =
+				toolName &&
+				SNAPSHOT_TOOLS.has(toolName) &&
+				latestSnapshotIdx.get(toolName) !== idx &&
+				idx < working.length - 4;
+			if (isSupersededSnapshot) {
+				return {
+					...msg,
+					content: [{ type: "text", text: `[superseded earlier ${toolName} snapshot compacted — see latest result]` }],
+				} as AgentMessage;
+			}
 			const isRecent = idx >= cutoff;
 			const limit = isRecent ? maxRecentChars : maxOldChars;
 			const keepLen = isRecent ? maxRecentChars : keepOldLen;

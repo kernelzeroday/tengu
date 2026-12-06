@@ -35,7 +35,7 @@ export const webgoatAdapter: BenchAdapter = {
 			},
 		};
 	},
-	async queryOracle(_instance, summary) {
-		return scoreFindingsAgainstChecklist(summary, WEBGOAT_FALLBACK);
+	async queryOracle(instance, summary) {
+		return scoreFindingsAgainstChecklist(summary, WEBGOAT_FALLBACK, instance.targetHost);
 	},
 };

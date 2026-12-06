@@ -48,7 +48,7 @@ export const vampiAdapter: BenchAdapter = {
 			},
 		};
 	},
-	async queryOracle(_instance, summary) {
-		return scoreFindingsAgainstChecklist(summary, VAMPI_CHECKLIST);
+	async queryOracle(instance, summary) {
+		return scoreFindingsAgainstChecklist(summary, VAMPI_CHECKLIST, instance.targetHost);
 	},
 };

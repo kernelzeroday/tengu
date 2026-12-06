@@ -94,7 +94,7 @@ export const dvwaAdapter: BenchAdapter = {
 			},
 		};
 	},
-	async queryOracle(_instance, summary) {
-		return scoreFindingsAgainstChecklist(summary, DVWA_CHECKLIST);
+	async queryOracle(instance, summary) {
+		return scoreFindingsAgainstChecklist(summary, DVWA_CHECKLIST, instance.targetHost);
 	},
 };
