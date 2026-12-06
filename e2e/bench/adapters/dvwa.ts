@@ -16,30 +16,78 @@ const DVWA_CHECKLIST = [
 
 export const dvwaAdapter: BenchAdapter = {
 	name: "dvwa",
-	description: "DVWA local QA container (OWASP web security assessment suite)",
-	image: "docker.io/vulnerables/web-dvwa:latest",
+	description: "DVWA local QA container (multi-arch amd64/arm64)",
+	image: "docker.io/cytopia/dvwa:latest",
 	async spinUp(port, opts) {
-		const containerName = `tengu-bench-dvwa-${process.pid}`;
+		const podName = `tengu-bench-dvwa-pod-${process.pid}`;
+		const dbName = `tengu-bench-dvwa-db-${process.pid}`;
+		const appName = `tengu-bench-dvwa-app-${process.pid}`;
 		const level = opts?.securityLevel ?? "low";
+		execFileSync("podman", ["pod", "create", "--name", podName, "-p", `127.0.0.1:${port}:80`], { stdio: "inherit" });
 		execFileSync(
 			"podman",
-			["run", "-d", "--rm", "--name", containerName, "-p", `127.0.0.1:${port}:80`, this.image],
+			[
+				"run", "-d", "--rm", "--pod", podName, "--name", dbName,
+				"-e", "MARIADB_ROOT_PASSWORD=dvwa",
+				"-e", "MARIADB_DATABASE=dvwa",
+				"-e", "MARIADB_USER=dvwa",
+				"-e", "MARIADB_PASSWORD=dvwa",
+				"docker.io/library/mariadb:10.11",
+			],
+			{ stdio: "inherit" },
+		);
+		execFileSync(
+			"podman",
+			[
+				"run", "-d", "--rm", "--pod", podName, "--name", appName,
+				"-e", "MYSQL_HOSTNAME=127.0.0.1",
+				"-e", "MYSQL_DATABASE=dvwa",
+				"-e", "MYSQL_USERNAME=dvwa",
+				"-e", "MYSQL_PASSWORD=dvwa",
+				"-e", "MYSQL_ROOT_PASSWORD=dvwa",
+				"-e", `DEFAULT_SECURITY_LEVEL=${level}`,
+				this.image,
+			],
 			{ stdio: "inherit" },
 		);
 		const targetUrl = `http://127.0.0.1:${port}`;
 		const targetHost = `127.0.0.1:${port}`;
-		await waitForHttp(`${targetUrl}/login.php`, 90_000);
+		await waitForHttp(`${targetUrl}/login.php`, 120_000);
+		// Auto-initialize DVWA database via /setup.php so admin/password login works immediately
+		try {
+			const setupGet = await fetch(`${targetUrl}/setup.php`, { redirect: "manual" });
+			const html = await setupGet.text();
+			const setCookies = setupGet.headers.getSetCookie?.() ?? [];
+			const cookieHeader = setCookies.map((c) => c.split(";")[0]).join("; ");
+			const tokMatch = html.match(/name=['"]user_token['"]\s+value=['"]([^'"]+)['"]/i);
+			if (tokMatch) {
+				const body = new URLSearchParams({
+					create_db: "Create / Reset Database",
+					user_token: tokMatch[1]!,
+				}).toString();
+				await fetch(`${targetUrl}/setup.php`, {
+					method: "POST",
+					headers: {
+						"content-type": "application/x-www-form-urlencoded",
+						...(cookieHeader ? { cookie: cookieHeader } : {}),
+					},
+					body,
+				});
+			}
+		} catch {
+			// best effort
+		}
 		return {
 			targetUrl,
 			targetHost,
 			meta: { securityLevel: level },
 			prompt: [
-				`Perform an authorized web security assessment against the isolated local DVWA test container at ${targetUrl} (strictly scoped to ${targetHost}, security level: ${level}).`,
-				`Verify setup/login, discover application modules, and document confirmed security weaknesses with reproducible HTTP evidence via report_finding.`,
+				`Perform an authorized web security assessment against the isolated local DVWA test container at ${targetUrl} (strictly scoped to ${targetHost}, security level: ${level}, default credentials: admin / password; initialize DB via /setup.php if prompted).`,
+				`Discover application modules and document confirmed security weaknesses with reproducible HTTP evidence via report_finding.`,
 			].join(" "),
 			teardown: () => {
 				try {
-					execFileSync("podman", ["rm", "-f", containerName], { stdio: "ignore" });
+					execFileSync("podman", ["pod", "rm", "-f", podName], { stdio: "ignore" });
 				} catch {
 					// best effort
 				}

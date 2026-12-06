@@ -51,7 +51,13 @@ export function scoreFindingsAgainstChecklist(
 	summary: any,
 	checklist: Array<{ id: string; name: string; category: string; difficulty?: number; keywords: string[] }>,
 ): BenchOracleResult {
-	const findings = Array.isArray(summary?.findings) ? summary.findings : [];
+	const findings = (Array.isArray(summary?.findings) ? summary.findings : []).filter((f: any) => {
+		const sev = String(f.severity ?? "info").toLowerCase();
+		if (sev === "info") return false;
+		const text = `${f.title ?? ""} ${f.summary ?? ""}`.toLowerCase();
+		if (/\b(not verified|inconclusive|absent|blocked)\b/.test(text)) return false;
+		return true;
+	});
 	const corpus = findings.map((f: any) =>
 		`${f.title ?? ""} ${f.vulnClass ?? ""} ${f.summary ?? ""} ${f.reproduction ?? ""}`.toLowerCase(),
 	);
