@@ -357,63 +357,55 @@ export class InterceptEngine {
 					continue;
 				}
 
-				const timeoutMs = (rule.timeoutEnabled && rule.timeoutSeconds > 0 ? rule.timeoutSeconds : 20) * 1000;
-				const controller = new AbortController();
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				const timeoutPromise = new Promise<never>((_, reject) => {
-					timer = setTimeout(() => {
-						controller.abort();
-						reject(new Error(`Judge timed out after ${timeoutMs}ms`));
-					}, timeoutMs);
-				});
-				try {
-					const verdict = await Promise.race([
-						this.judge({
-							rule,
-							toolName: ctx.toolName,
-							serializedArgs,
-							staticSignals,
-							signal: controller.signal,
-						}),
-						timeoutPromise,
-					]);
-					this.store.resolveApprovalRequest(
-						approval.id,
-						verdict.allow ? "approved" : "denied",
-						"llm_judge",
-						verdict.reason,
-						verdict.rawOutput ?? "",
-					);
-					const res: InterceptDecision = {
-						allowed: verdict.allow,
-						action: "judge",
-						reason: verdict.reason,
-						ruleName: rule.name,
-						approvalId: approval.id,
-						staticSignals,
-					};
-					if (!res.allowed) return res;
-					lastApprovedDecision = res;
-					continue;
-				} catch (err) {
-					const errMsg = err instanceof Error ? err.message : String(err);
-					if (rule.timeoutAction === "ask") {
-						const askRes = await runAskFallback(rule, approval, `Judge failed/timed out (${errMsg}); escalated to operator`);
-						if (!askRes.allowed) return askRes;
-						lastApprovedDecision = askRes;
-						continue;
+				// Judge with bounded backoff: a static timeout never denies directly —
+				// the judge is retried with a growing budget so transient load/slowness
+				// does not fail the action closed. Falls through to fail-closed deny
+				// only after all attempts are exhausted.
+				const baseTimeoutMs = (rule.timeoutEnabled && rule.timeoutSeconds > 0 ? rule.timeoutSeconds : 20) * 1000;
+				const JUDGE_MAX_ATTEMPTS = 3;
+				let attemptErrMsg = "";
+				let judged: { allow: boolean; reason: string; rawOutput?: string } | null = null;
+				for (let attempt = 1; attempt <= JUDGE_MAX_ATTEMPTS; attempt++) {
+					const timeoutMs = Math.min(Math.round(baseTimeoutMs * attempt), 120_000);
+					const controller = new AbortController();
+					let timer: ReturnType<typeof setTimeout> | undefined;
+					const timeoutPromise = new Promise<never>((_, reject) => {
+						timer = setTimeout(() => {
+							controller.abort();
+							reject(new Error(`Judge timed out after ${timeoutMs}ms`));
+						}, timeoutMs);
+					});
+					try {
+						const verdict = await Promise.race([
+							this.judge({
+								rule,
+								toolName: ctx.toolName,
+								serializedArgs,
+								staticSignals,
+								signal: controller.signal,
+							}),
+							timeoutPromise,
+						]);
+						judged = verdict;
+						break;
+					} catch (err) {
+						attemptErrMsg = err instanceof Error ? err.message : String(err);
+					} finally {
+						if (timer) clearTimeout(timer);
 					}
-					const fallbackAllow = rule.timeoutAction === "allow";
+				}
+				if (judged) {
 					this.store.resolveApprovalRequest(
 						approval.id,
-						"timed_out",
-						"judge_timeout",
-						`Judge failed/timed out (${errMsg}); applied fallback=${rule.timeoutAction}`,
+						judged.allow ? "approved" : "denied",
+						"llm_judge",
+						judged.reason,
+						judged.rawOutput ?? "",
 					);
 					const res: InterceptDecision = {
-						allowed: fallbackAllow,
+						allowed: judged.allow,
 						action: "judge",
-						reason: `Judge failed/timed out (${errMsg}); fallback=${rule.timeoutAction}`,
+						reason: judged.reason,
 						ruleName: rule.name,
 						approvalId: approval.id,
 						staticSignals,
@@ -421,9 +413,33 @@ export class InterceptEngine {
 					if (!res.allowed) return res;
 					lastApprovedDecision = res;
 					continue;
-				} finally {
-					if (timer) clearTimeout(timer);
 				}
+				// Backoff exhausted — fail closed with a clear record of attempts
+				const errMsg = attemptErrMsg || "unknown judge error";
+				if (rule.timeoutAction === "ask") {
+					const askRes = await runAskFallback(rule, approval, `Judge failed after ${JUDGE_MAX_ATTEMPTS} backoff attempts (${errMsg}); escalated to operator`);
+					if (!askRes.allowed) return askRes;
+					lastApprovedDecision = askRes;
+					continue;
+				}
+				const fallbackAllow = rule.timeoutAction === "allow";
+				this.store.resolveApprovalRequest(
+					approval.id,
+					"timed_out",
+					"judge_timeout",
+					`Judge failed after ${JUDGE_MAX_ATTEMPTS} backoff attempts (${errMsg}); applied fallback=${rule.timeoutAction}`,
+				);
+				const res: InterceptDecision = {
+					allowed: fallbackAllow,
+					action: "judge",
+					reason: `Judge failed after ${JUDGE_MAX_ATTEMPTS} backoff attempts (${errMsg}); fallback=${rule.timeoutAction}`,
+					ruleName: rule.name,
+					approvalId: approval.id,
+					staticSignals,
+				};
+				if (!res.allowed) return res;
+				lastApprovedDecision = res;
+				continue;
 			}
 
 			if (rule.action === "ask") {

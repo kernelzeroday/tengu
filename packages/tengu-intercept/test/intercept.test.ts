@@ -201,3 +201,84 @@ test("Static passthrough skips LLM judge for non-mutating planning/logging tools
 		store.close();
 	}
 });
+
+test("Judge backoff: first static timeout retries with growing budget, then succeeds", async () => {
+	const store = new SqliteTenguStore(":memory:");
+	try {
+		const task = store.createTask({ name: "Backoff Test" });
+		let calls = 0;
+		const engine = new InterceptEngine({
+			store,
+			judge: async () => {
+				calls++;
+				if (calls === 1) throw new Error("LLM endpoint unreachable");
+				return { allow: true, reason: "Judge recovered" };
+			},
+		});
+		engine.seedBuiltinRules();
+		store.upsertInterceptRule({
+			name: "custom_backoff_rule",
+			scope: "global",
+			taskId: null,
+			assetPattern: "",
+			target: "tool_input",
+			matchType: "regex",
+			pattern: "BACKOFF_TRIGGER",
+			action: "judge",
+			ruleClass: "judge",
+			rationale: "test",
+			message: "backoff test",
+			priority: 100,
+			enabled: true,
+			seedBatch: "test",
+			timeoutEnabled: true,
+			timeoutSeconds: 0.05,
+			timeoutAction: "deny",
+		});
+		const res = await engine.evaluate({ taskId: task.id, toolName: "bash", toolArgs: { command: "BACKOFF_TRIGGER" } });
+		assert.equal(res.allowed, true, "Retry after static timeout must not fail closed");
+		assert.equal(calls, 2);
+	} finally {
+		store.close();
+	}
+});
+
+test("Judge backoff exhausts all attempts and then fails closed", async () => {
+	const store = new SqliteTenguStore(":memory:");
+	try {
+		const task = store.createTask({ name: "Backoff Exhaustion Test" });
+		let calls = 0;
+		const engine = new InterceptEngine({
+			store,
+			judge: async () => {
+				calls++;
+				throw new Error("judge always dead");
+			},
+		});
+		engine.seedBuiltinRules();
+		store.upsertInterceptRule({
+			name: "custom_exhaust_rule",
+			scope: "global",
+			taskId: null,
+			assetPattern: "",
+			target: "tool_input",
+			matchType: "regex",
+			pattern: "EXHAUST_TRIGGER",
+			action: "judge",
+			ruleClass: "judge",
+			rationale: "test",
+			message: "exhaustion test",
+			priority: 100,
+			enabled: true,
+			seedBatch: "test",
+			timeoutEnabled: true,
+			timeoutSeconds: 0.05,
+			timeoutAction: "deny",
+		});
+		const res = await engine.evaluate({ taskId: task.id, toolName: "bash", toolArgs: { command: "EXHAUST_TRIGGER" } });
+		assert.equal(res.allowed, false, "Exhausted backoff attempts must fail closed");
+		assert.equal(calls, 3);
+	} finally {
+		store.close();
+	}
+});
