@@ -24,6 +24,43 @@ import { type LiveAgentStatus, type LiveTaskStatusSnapshot, writeLiveStatusSnaps
 import { buildPlannerPrompt, buildRetesterPrompt, buildWorkerPrompt } from "./prompts.ts";
 import { type TenguToolContext, TenguToolSet } from "./tools.ts";
 
+function isTransientLlmError(msg: string): boolean {
+	return /ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|fetch failed|Connection error|socket hang up|\b429\b|\b502\b|\b503\b|\b504\b/i.test(
+		msg,
+	);
+}
+
+async function promptWithRetry(
+	agent: Agent,
+	promptText: string,
+	shouldStop: () => boolean,
+	onRetry: (attempt: number, delayMs: number, errMsg: string) => void,
+	maxRetries = 3,
+): Promise<void> {
+	for (let attempt = 0; attempt <= maxRetries; attempt++) {
+		try {
+			await agent.prompt(promptText);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			if (attempt < maxRetries && !shouldStop() && isTransientLlmError(msg)) {
+				const delayMs = 2000 * 2 ** attempt;
+				onRetry(attempt + 1, delayMs, msg);
+				await new Promise((r) => setTimeout(r, delayMs));
+				continue;
+			}
+			throw err;
+		}
+		const errMsg = agent.state.errorMessage;
+		if (errMsg && !shouldStop() && attempt < maxRetries && isTransientLlmError(errMsg)) {
+			const delayMs = 2000 * 2 ** attempt;
+			onRetry(attempt + 1, delayMs, errMsg);
+			await new Promise((r) => setTimeout(r, delayMs));
+			continue;
+		}
+		return;
+	}
+}
+
 export interface TenguEngineEvent {
 	type:
 		| "task_started"
@@ -830,16 +867,21 @@ export class TenguOrchestrator {
 					2,
 				);
 				try {
-					await planner.prompt(
-						[
-							`Round ${round}/${maxRounds}: Review the pre-fetched Graph Overview below, check the 10-class Vulnerability Coverage Matrix for gaps, dispatch non-overlapping high-impact intents via add_intent, or prove/complete goals.`,
-							nudges.length ? `\nNudges:\n- ${nudges.join("\n- ")}` : "",
-							`\n${pacingBlock}`,
-							hygieneBlock ? `\n${hygieneBlock}` : "",
-							`\n## Pre-Fetched Graph Overview\n\`\`\`json\n${compactOverview}\n\`\`\``,
-						]
-							.filter(Boolean)
-							.join("\n"),
+					const plannerPromptText = [
+						`Round ${round}/${maxRounds}: Review the pre-fetched Graph Overview below, check the 10-class Vulnerability Coverage Matrix for gaps, dispatch non-overlapping high-impact intents via add_intent, or prove/complete goals.`,
+						nudges.length ? `\nNudges:\n- ${nudges.join("\n- ")}` : "",
+						`\n${pacingBlock}`,
+						hygieneBlock ? `\n${hygieneBlock}` : "",
+						`\n## Pre-Fetched Graph Overview\n\`\`\`json\n${compactOverview}\n\`\`\``,
+					]
+						.filter(Boolean)
+						.join("\n");
+					await promptWithRetry(
+						planner,
+						plannerPromptText,
+						() => ctrl.stopped,
+						(attempt, delayMs, errMsg) =>
+							this.emit("info", taskId, `Planner round ${round} transient LLM error (retry ${attempt}/3 in ${delayMs}ms): ${errMsg}`),
 					);
 					if (planner.state.errorMessage && !ctrl.stopped) {
 						throw new Error(`LLM error (${endpoint.model.provider}/${endpoint.model.id}): ${planner.state.errorMessage}`);
@@ -986,8 +1028,14 @@ export class TenguOrchestrator {
 		this.activeWorkers.set(intentId, worker);
 
 		try {
-			await worker.prompt(`Execute intent #${intentId}: ${summary}`);
 			const ctrlCheck = this.taskControls.get(task.id);
+			await promptWithRetry(
+				worker,
+				`Execute intent #${intentId}: ${summary}`,
+				() => Boolean(ctrlCheck?.stopped),
+				(attempt, delayMs, errMsg) =>
+					this.emit("info", task.id, `Worker ${workerId} transient LLM error (retry ${attempt}/3 in ${delayMs}ms): ${errMsg}`, { intentId }),
+			);
 			if (worker.state.errorMessage && !ctrlCheck?.stopped) {
 				throw new Error(`LLM error (${endpoint.model.provider}/${endpoint.model.id}): ${worker.state.errorMessage}`);
 			}
