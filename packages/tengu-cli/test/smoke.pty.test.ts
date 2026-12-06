@@ -99,11 +99,14 @@ test("Smoke: logs TUI wraps long lines across multi rows instead of truncating",
 		assert.ok(result.output.includes("\x1b[35m"), "wrapped rows of a [tool_call] line should carry ANSI magenta");
 		const tailWrapped = result.output.match(/\x1b\[35m[^\x1b]*wrapped-tail-marker/);
 		assert.ok(tailWrapped, "wrapped continuation row with the tail marker should be wrapped in ANSI magenta");
-		// Only the body must not truncate; header/sidebar may ellipsis by design
+		// Only the body must not truncate; sidebar/header/footer may ellipsis by design.
+		// Split into sidebar + body by the separator and assert only on the body region.
 		const tailSegments = plain.split(/\r?\n/).filter((l) => l.includes("wrapped-tail-marker"));
 		assert.ok(tailSegments.length > 0, "tail marker row present");
 		for (const seg of tailSegments) {
-			assert.ok(!seg.includes("…"), `wrapped body row must not carry an ellipsis: ${seg}`);
+			const body = seg.split("│").pop() ?? seg; // sidebar separator is the right edge of the sidebar
+			assert.ok(body.includes("wrapped-tail-marker"), "tail marker present in body region");
+			assert.ok(!body.includes("…"), `wrapped body row must not carry an ellipsis: ${body}`);
 		}
 	} finally {
 		tmp.cleanup();

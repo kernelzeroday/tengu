@@ -630,6 +630,13 @@ async function main(): Promise<void> {
 						process.off("SIGUSR1", handlePause);
 						process.off("SIGTERM", handleStop);
 						process.off("SIGINT", handleStop);
+						// Disconnect MCP servers so the detached background process can exit —
+						// open MCP sockets otherwise keep the event loop alive.
+						try {
+							await mcpBridge.disconnectAll();
+						} catch (err) {
+							console.error(`[mcp] disconnect error: ${err instanceof Error ? err.message : String(err)}`);
+						}
 					}
 				} else {
 					printHelp();
