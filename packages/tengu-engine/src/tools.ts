@@ -34,6 +34,25 @@ import { checkDimensionZeroYield, inferDimension, normalizeDimension } from "./d
 import { fallbackCurateFinding, type FindingCuratorFn } from "./finding-curator.ts";
 import { findSkill, formatSkillIndex, renderSkillPlaybook } from "./skills.ts";
 
+export interface RuntimeConfigPatch {
+	maxRounds?: number;
+	maxWorkers?: number;
+	maxTurns?: number;
+	workerTimeoutSec?: number;
+	intentQueueLimit?: number;
+	reason?: string;
+}
+
+export interface RuntimeConfigSnapshot {
+	round: number;
+	maxRounds: number;
+	maxWorkers: number;
+	maxTurns: number;
+	workerTimeoutSec: number;
+	intentQueueLimit: number;
+	adaptive: boolean;
+}
+
 export interface TenguToolContext {
 	intercept?: InterceptEngine;
 	store: TenguStore;
@@ -54,6 +73,8 @@ export interface TenguToolContext {
 	onResumeEngagement?: (taskId: number) => boolean;
 	onStopEngagement?: (taskId: number) => boolean;
 	onTaskChanged?: (taskId: number) => void;
+	/** Optional live-runtime hook allowing Planner / Main Agent to self-configure the running orchestrator process. */
+	onConfigureRuntime?: (taskId: number, patch: RuntimeConfigPatch) => RuntimeConfigSnapshot | null;
 	/** Optional LLM-backed Finding Curator mini-worker for semantic dedup & severity calibration. */
 	findingCurator?: FindingCuratorFn;
 	/** Optional callback fired whenever a finding is created or merged (used for live sibling sync). */
@@ -1718,30 +1739,45 @@ export class TenguToolSet {
 	private configureTaskTool(): AgentTool<any> {
 		return makeTool(
 			"configure_task",
-			"Configure Task",
-			"Update parameters of the current pentest task (max_workers, max_turns, autopilot, coverage_enabled, scope_write_guard, description, name).",
+			"Configure Task & Live Runtime",
+			"Update parameters of the current pentest task AND live running orchestrator process (max_workers, max_rounds [0=adaptive], max_turns [0=unlimited], worker_timeout_sec, intent_queue_limit, autopilot, coverage_enabled, scope_write_guard, description, name). Call this whenever system coverage/impact telemetry shows you need more/fewer workers, rounds, queue capacity, or worker time.",
 			"sequential",
 			{
 				name: { type: "string" },
 				description: { type: "string" },
-				max_workers: { type: "number" },
-				max_turns: { type: "number" },
+				max_workers: { type: "number", description: "Concurrent workers (1-8)" },
+				max_rounds: { type: "number", description: "Planner round limit (0 = adaptive until coverage/goals converge, or 1-50)" },
+				max_turns: { type: "number", description: "Per-worker tool-turn limit (0 = unlimited, bounded by worker_timeout_sec)" },
+				worker_timeout_sec: { type: "number", description: "Per-worker wall-clock timeout in seconds (120-1800, default 600)" },
+				intent_queue_limit: { type: "number", description: "Max open+running intents in queue (4-24, default 8)" },
 				autopilot: { type: "boolean" },
 				coverage_enabled: { type: "boolean" },
 				scope_write_guard: { type: "boolean" },
+				reason: { type: "string", description: "Brief rationale for this self-configuration change" },
 			},
 			[],
 			(p) => {
+				const clampedWorkers = p.max_workers != null ? Math.max(1, Math.min(8, Math.round(Number(p.max_workers)))) : undefined;
+				const clampedTurns = p.max_turns != null ? Math.max(0, Math.min(200, Math.round(Number(p.max_turns)))) : undefined;
 				const updated = this.ctx.store.updateTaskConfig(this.ctx.taskId, {
 					...(p.name != null ? { name: String(p.name) } : {}),
 					...(p.description != null ? { description: String(p.description) } : {}),
-					...(p.max_workers != null ? { maxWorkers: Number(p.max_workers) } : {}),
-					...(p.max_turns != null ? { maxTurns: Number(p.max_turns) } : {}),
+					...(clampedWorkers != null ? { maxWorkers: clampedWorkers } : {}),
+					...(clampedTurns != null ? { maxTurns: clampedTurns } : {}),
 					...(p.autopilot != null ? { autopilot: Boolean(p.autopilot) } : {}),
 					...(p.coverage_enabled != null ? { coverageEnabled: Boolean(p.coverage_enabled) } : {}),
 					...(p.scope_write_guard != null ? { scopeWriteGuard: Boolean(p.scope_write_guard) } : {}),
 				});
-				return updated ? ok(updated) : fail(`Task #${this.ctx.taskId} not found`);
+				if (!updated) return fail(`Task #${this.ctx.taskId} not found`);
+				const liveRuntime = this.ctx.onConfigureRuntime?.(this.ctx.taskId, {
+					...(p.max_rounds != null ? { maxRounds: Number(p.max_rounds) } : {}),
+					...(clampedWorkers != null ? { maxWorkers: clampedWorkers } : {}),
+					...(clampedTurns != null ? { maxTurns: clampedTurns } : {}),
+					...(p.worker_timeout_sec != null ? { workerTimeoutSec: Number(p.worker_timeout_sec) } : {}),
+					...(p.intent_queue_limit != null ? { intentQueueLimit: Number(p.intent_queue_limit) } : {}),
+					...(p.reason != null ? { reason: String(p.reason) } : {}),
+				});
+				return ok({ task: updated, ...(liveRuntime ? { live_runtime: liveRuntime } : {}) });
 			},
 		);
 	}

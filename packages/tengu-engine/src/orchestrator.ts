@@ -22,7 +22,7 @@ import { renderBacklogHygiene, renderPacingGuidance } from "./hygiene-pacing.ts"
 import { detectRefusal, LlmPool } from "./llm-pool.ts";
 import { type LiveAgentStatus, type LiveTaskStatusSnapshot, writeLiveStatusSnapshot } from "./live-status.ts";
 import { buildPlannerPrompt, buildRetesterPrompt, buildWorkerPrompt } from "./prompts.ts";
-import { type TenguToolContext, TenguToolSet } from "./tools.ts";
+import { type RuntimeConfigPatch, type RuntimeConfigSnapshot, type TenguToolContext, TenguToolSet } from "./tools.ts";
 
 function isTransientLlmError(msg: string): boolean {
 	return /ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|fetch failed|Connection error|socket hang up|\b429\b|\b502\b|\b503\b|\b504\b/i.test(
@@ -106,6 +106,8 @@ interface TaskRunControl {
 	activePlanner: Agent | null;
 	round: number;
 	maxRounds: number;
+	workerTimeoutSec: number;
+	intentQueueLimit: number;
 	model: string;
 	startedAt: string;
 	startedMs: number;
@@ -170,6 +172,46 @@ export class TenguOrchestrator {
 			updatedAt: new Date().toISOString(),
 			agents: [...ctrl.agents.values()],
 		};
+	}
+
+	public configureRunningTask(taskId: number, patch: RuntimeConfigPatch): RuntimeConfigSnapshot | null {
+		const ctrl = this.taskControls.get(taskId);
+		const taskRec = this.store.getTask(taskId);
+		if (!ctrl) return null;
+		if (patch.maxRounds != null && Number.isFinite(patch.maxRounds)) {
+			ctrl.maxRounds = Math.max(0, Math.min(50, Math.round(patch.maxRounds)));
+		}
+		if (patch.workerTimeoutSec != null && Number.isFinite(patch.workerTimeoutSec)) {
+			ctrl.workerTimeoutSec = Math.max(120, Math.min(1800, Math.round(patch.workerTimeoutSec)));
+		}
+		if (patch.intentQueueLimit != null && Number.isFinite(patch.intentQueueLimit)) {
+			ctrl.intentQueueLimit = Math.max(4, Math.min(24, Math.round(patch.intentQueueLimit)));
+		}
+		const maxWorkers =
+			patch.maxWorkers != null && Number.isFinite(patch.maxWorkers)
+				? Math.max(1, Math.min(8, Math.round(patch.maxWorkers)))
+				: taskRec?.maxWorkers ?? 3;
+		const maxTurns =
+			patch.maxTurns != null && Number.isFinite(patch.maxTurns)
+				? Math.max(0, Math.min(200, Math.round(patch.maxTurns)))
+				: taskRec?.maxTurns ?? 0;
+		const snap: RuntimeConfigSnapshot = {
+			round: ctrl.round,
+			maxRounds: ctrl.maxRounds,
+			maxWorkers,
+			maxTurns,
+			workerTimeoutSec: ctrl.workerTimeoutSec,
+			intentQueueLimit: ctrl.intentQueueLimit,
+			adaptive: ctrl.maxRounds === 0,
+		};
+		this.flushLiveStatus(taskId);
+		this.emit(
+			"info",
+			taskId,
+			`[runtime_configured] max_rounds=${snap.maxRounds === 0 ? "auto" : snap.maxRounds} max_workers=${snap.maxWorkers} max_turns=${snap.maxTurns} worker_timeout_sec=${snap.workerTimeoutSec} intent_queue_limit=${snap.intentQueueLimit}${patch.reason ? ` (${patch.reason})` : ""}`,
+			{ data: snap },
+		);
+		return snap;
 	}
 
 	private flushLiveStatus(taskId: number, finalStatus?: LiveTaskStatusSnapshot["status"]): void {
@@ -338,7 +380,7 @@ export class TenguOrchestrator {
 		const toolStartTimes = new Map<string, number>();
 		const taskRec = this.store.getTask(input.taskId);
 		const agentStartMs = Date.now();
-		const workerRunTimeoutMs = 600_000; // Pojun default: run_seconds = 600 (10 min wall-clock per intent)
+		const workerRunTimeoutMs = (this.taskControls.get(input.taskId)?.workerTimeoutSec ?? 600) * 1000;
 		const configuredTurns = taskRec?.maxTurns ?? 0;
 		const isPlanner = input.intentId == null && input.role.startsWith("planner-");
 		const unlimitedWorkerTurns = !isPlanner && configuredTurns === 0; // Pojun default: max_turns = 0 (unlimited)
@@ -565,6 +607,7 @@ export class TenguOrchestrator {
 			runDir,
 			onKillWork: (id) => this.killWork(id),
 			onSteerWork: (id, msg) => this.steerWork(id, msg),
+			onConfigureRuntime: (tid, patch) => this.configureRunningTask(tid, patch),
 			findingCurator,
 			onFindingRecorded: (finding, merged, reason) => {
 				this.emit(
@@ -722,7 +765,7 @@ export class TenguOrchestrator {
 		if (!task) throw new Error(`Task #${taskId} not found`);
 
 		this.intercept.seedBuiltinRules();
-		const maxRoundsInit = options?.maxRounds ?? Math.min(task.maxTurns, 12);
+		const maxRoundsInit = options?.maxRounds !== undefined ? Math.max(0, Math.min(50, Math.round(options.maxRounds))) : 0;
 		const firstEp = this.pool.listEndpoints()[0];
 		const ctrl: TaskRunControl = {
 			paused: false,
@@ -731,6 +774,8 @@ export class TenguOrchestrator {
 			activePlanner: null,
 			round: 0,
 			maxRounds: maxRoundsInit,
+			workerTimeoutSec: 600,
+			intentQueueLimit: 8,
 			model: firstEp ? `${firstEp.model.provider}/${firstEp.model.id}` : "unknown",
 			startedAt: new Date().toISOString(),
 			startedMs: Date.now(),
@@ -742,7 +787,7 @@ export class TenguOrchestrator {
 		this.store.updateTaskStatus(taskId, "running");
 		this.emit("task_started", taskId, `Started autonomous task #${taskId}: ${task.name}`);
 
-		const maxRounds = options?.maxRounds ?? Math.min(task.maxTurns, 12);
+		const HARD_MAX_ROUNDS = 50;
 		let idleRounds = 0;
 		let lowNoveltyRounds = 0;
 		let prevGraphCounts = {
@@ -777,7 +822,8 @@ export class TenguOrchestrator {
 
 		try {
 			await this.bootstrapInitialRecon(taskId);
-			for (let round = 1; round <= maxRounds; round++) {
+			for (let round = 1; round <= HARD_MAX_ROUNDS; round++) {
+				if (ctrl.maxRounds > 0 && round > ctrl.maxRounds) break;
 				if (!(await this.waitIfPaused(taskId))) break;
 				const freshTask = this.store.getTask(taskId) ?? task;
 
@@ -788,7 +834,8 @@ export class TenguOrchestrator {
 				ctrl.round = round;
 				ctrl.model = `${endpoint.model.provider}/${endpoint.model.id}`;
 				this.flushLiveStatus(taskId, "running");
-				this.emit("planner_round", taskId, `Planner round ${round}/${maxRounds} using ${endpoint.model.id}`);
+				const roundLabel = ctrl.maxRounds > 0 ? `${round}/${ctrl.maxRounds}` : `${round}/auto`;
+				this.emit("planner_round", taskId, `Planner round ${roundLabel} using ${endpoint.model.id}`);
 				const plannerTools = this.createToolSet(taskId, null, `planner-r${round}`);
 				const planner = this.createGuardedAgent({
 					taskId,
@@ -865,11 +912,35 @@ export class TenguOrchestrator {
 					hostCovMap.set(host, cur);
 				}
 				const coverageByHost = hostCovMap.size > 1 ? Object.fromEntries(hostCovMap.entries()) : undefined;
-				const maxQueue = 8; // Pojun default: defaultIntentQueueLimit = 8
+				const maxQueue = ctrl.intentQueueLimit;
 				const pacingBlock = renderPacingGuidance(maxQueue, freshTask.maxWorkers, openList.length + runningList.length);
 				const hygieneBlock = renderBacklogHygiene(this.store, taskId, 15);
+				const elapsedMin = Math.round(((Date.now() - ctrl.startedMs) / 60_000) * 10) / 10;
+				const coreUntouched = matrixCoverage.untouched.filter((d) =>
+					["rce", "upload", "injection", "authz", "cred-reuse", "ssrf"].includes(d),
+				);
+				if (ctrl.maxRounds > 0 && round >= ctrl.maxRounds - 1 && (cov.untested > 0 || coreUntouched.length > 0)) {
+					nudges.push(
+						`[SYSTEM RUNTIME ADVISORY] Approaching round limit (${round}/${ctrl.maxRounds}) with ${cov.untested}/${cov.total} assets untested and core dimensions untouched (${coreUntouched.join(", ") || "none"}). You may call configure_task({ max_rounds: ${Math.min(50, ctrl.maxRounds + 6)}, reason: "..." }) or set max_rounds=0 (adaptive) to continue auditing.`,
+					);
+				}
+				if (allTaskAssets.length >= 35 && freshTask.maxWorkers < 4 && (cov.untested > 15 || coreUntouched.length >= 3)) {
+					nudges.push(
+						`[SYSTEM RUNTIME ADVISORY] Large attack surface (${allTaskAssets.length} assets, ${cov.untested} untested) with only max_workers=${freshTask.maxWorkers}. You may call configure_task({ max_workers: 4, intent_queue_limit: 12, reason: "..." }) to increase parallel throughput.`,
+					);
+				}
 				const compactOverview = JSON.stringify(
 					{
+						runtime: {
+							round,
+							max_rounds: ctrl.maxRounds,
+							adaptive_rounds: ctrl.maxRounds === 0,
+							max_workers: freshTask.maxWorkers,
+							max_turns: freshTask.maxTurns,
+							worker_timeout_sec: ctrl.workerTimeoutSec,
+							intent_queue_limit: ctrl.intentQueueLimit,
+							elapsed_min: elapsedMin,
+						},
 						coverage: ov.coverage,
 						...(coverageByHost ? { coverageByHost } : {}),
 						matrixCoverage,
@@ -891,7 +962,7 @@ export class TenguOrchestrator {
 				);
 				try {
 					const plannerPromptText = [
-						`Round ${round}/${maxRounds}: Review the pre-fetched Graph Overview below, check the 10-class Vulnerability Coverage Matrix for gaps, dispatch non-overlapping high-impact intents via add_intent, or prove/complete goals.`,
+						`Round ${roundLabel}: Review the pre-fetched Graph Overview & live runtime telemetry below, check the 10-class Vulnerability Coverage Matrix for gaps, self-configure runtime settings via configure_task if surface/coverage demands it, dispatch non-overlapping high-impact intents via add_intent, or prove/complete goals.`,
 						nudges.length ? `\nNudges:\n- ${nudges.join("\n- ")}` : "",
 						`\n${pacingBlock}`,
 						hygieneBlock ? `\n${hygieneBlock}` : "",
@@ -949,7 +1020,8 @@ export class TenguOrchestrator {
 				}
 				idleRounds = 0;
 
-				if (round < maxRounds) {
+				const hasMoreRounds = ctrl.maxRounds === 0 ? round < HARD_MAX_ROUNDS : round < ctrl.maxRounds;
+				if (hasMoreRounds) {
 					// Reactive wakeup: wait for ANY worker to complete, immediately refill its slot, then wake Planner
 					await Promise.race([...inFlight.values()].map((v) => v.promise));
 					if (ctrl.stopped) break;

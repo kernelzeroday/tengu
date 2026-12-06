@@ -221,7 +221,7 @@ async function main(): Promise<void> {
 			const hasTurnsFlag = typeof flags["max-turns"] === "string";
 			const maxWorkers = hasWorkersFlag ? Number(flags["max-workers"]) : 3; // Pojun defaultWorkers = 3
 			const maxTurns = hasTurnsFlag ? Number(flags["max-turns"]) : 0; // Pojun default max_turns = 0 (unlimited; 600s wall-clock per intent)
-			const maxRounds = typeof flags.rounds === "string" ? Number(flags.rounds) : 6;
+			const maxRounds = typeof flags.rounds === "string" ? Number(flags.rounds) : 0; // 0 = adaptive (agent self-configures via configure_task)
 			const existingTaskId = typeof flags.task === "string" ? requireIntArg(flags.task, "--task") : null;
 			const existingTask = existingTaskId != null ? store.getTask(existingTaskId) : null;
 			if (existingTaskId != null && !existingTask) {

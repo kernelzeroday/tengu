@@ -77,10 +77,10 @@ function parseArgs(argv: string[]) {
 	}
 	const preset =
 		out.profile === "quick"
-			? { rounds: 5, maxWorkers: 2, maxTurns: 20, timeoutMin: 30 }
+			? { rounds: 0, maxWorkers: 3, maxTurns: 0, timeoutMin: 25 }
 			: out.profile === "deep"
-				? { rounds: 14, maxWorkers: 4, maxTurns: 0, timeoutMin: 90 }
-				: { rounds: 10, maxWorkers: 3, maxTurns: 0, timeoutMin: 50 };
+				? { rounds: 0, maxWorkers: 4, maxTurns: 0, timeoutMin: 90 }
+				: { rounds: 0, maxWorkers: 3, maxTurns: 0, timeoutMin: 50 };
 	return {
 		...out,
 		rounds: out.rounds ?? preset.rounds,

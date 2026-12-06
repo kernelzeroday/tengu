@@ -131,6 +131,46 @@ test("Pojun parity: automatic attack-chain continuation on HIGH/CRITICAL finding
 		assert.ok(digest);
 		assert.equal(digest.olderFactCount, 6);
 		assert.equal(digest.factHighlights.length, 6);
+
+		// Verify live runtime self-configuration via configure_task
+		let capturedPatch: any = null;
+		const selfAdminTools = new TenguToolSet({
+			store,
+			evidence: new EvidenceStore(store, join(dir, "evidence")),
+			listeners: new ListenerManager(),
+			jobs: new JobManager(),
+			scripts: new ScriptWorkspace(join(dir, "scripts")),
+			vulnIntel: new VulnIntelService(store),
+			taskId: task.id,
+			runDir: dir,
+			onConfigureRuntime: (_tid, patch) => {
+				capturedPatch = patch;
+				return {
+					round: 2,
+					maxRounds: patch.maxRounds ?? 0,
+					maxWorkers: patch.maxWorkers ?? 3,
+					maxTurns: patch.maxTurns ?? 0,
+					workerTimeoutSec: patch.workerTimeoutSec ?? 600,
+					intentQueueLimit: patch.intentQueueLimit ?? 8,
+					adaptive: (patch.maxRounds ?? 0) === 0,
+				};
+			},
+		});
+		const cfgTool = selfAdminTools.plannerTools().find((t) => t.name === "configure_task")!;
+		const cfgRes = await cfgTool.execute("cfg-1", {
+			max_workers: 5,
+			max_rounds: 0,
+			worker_timeout_sec: 900,
+			intent_queue_limit: 14,
+			reason: "Large composite surface with untouched rce/upload dimensions",
+		});
+		const cfgDetails = cfgRes.details as any;
+		assert.equal(cfgDetails.task.maxWorkers, 5);
+		assert.equal(cfgDetails.live_runtime.adaptive, true);
+		assert.equal(cfgDetails.live_runtime.workerTimeoutSec, 900);
+		assert.equal(cfgDetails.live_runtime.intentQueueLimit, 14);
+		assert.equal(capturedPatch.maxWorkers, 5);
+		assert.equal(capturedPatch.maxRounds, 0);
 		store.close();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
