@@ -58,22 +58,19 @@ test("TenguCockpitApp renders chat-first cockpit and all sidebar modes within vi
 			getRows: () => 30,
 		});
 
-		const modes: SidebarMode[] = ["live", "graph", "findings"];
-		for (const mode of modes) {
-			app.sidebarMode = mode;
-			const lines = app.render(120);
-			assert.equal(lines.length, 30);
-			for (const line of lines) {
-				assert.ok(visibleWidth(line) <= 120, `Mode ${mode} exceeded width 120: ${visibleWidth(line)}`);
-			}
-		}
+		assert.equal(app.sidebarState, "closed", "Chat should be fullscreen (sidebar closed) by default");
 
-		// Collapsed sidebar (full-width chat)
-		app.sidebarOpen = false;
-		const fullLines = app.render(100);
-		assert.equal(fullLines.length, 30);
-		for (const line of fullLines) {
-			assert.ok(visibleWidth(line) <= 100);
+		const modes: SidebarMode[] = ["live", "graph", "findings"];
+		for (const state of ["open", "minimized", "closed"] as const) {
+			app.sidebarState = state;
+			for (const mode of modes) {
+				app.sidebarMode = mode;
+				const lines = app.render(120);
+				assert.equal(lines.length, 30);
+				for (const line of lines) {
+					assert.ok(visibleWidth(line) <= 120, `State ${state} mode ${mode} exceeded width 120: ${visibleWidth(line)}`);
+				}
+			}
 		}
 
 		// RPC parity methods + JSON-RPC 2.0 -32601 error code

@@ -45,16 +45,18 @@ test("Property P8: TenguCockpitApp.render(cols) honors exact viewport rows and v
 			(rng) => ({
 				cols: rng.int(40, 180),
 				rows: rng.int(14, 50),
-				sidebar: rng.bool(0.5),
+				panelState: rng.pick(["open", "minimized", "closed"] as const),
+				cycleMode: rng.bool(0.5),
 			}),
-			({ cols, rows, sidebar }) => {
+			({ cols, rows, panelState, cycleMode }) => {
 				currentRows = rows;
-				if (sidebar) app.handleGlobalKey("\t");
+				app.sidebarState = panelState;
+				if (cycleMode) app.handleGlobalKey("\t");
 				const lines = app.render(cols);
-				assert.equal(lines.length, rows, `Expected exact ${rows} rows, got ${lines.length} at ${cols}x${rows}`);
+				assert.equal(lines.length, rows, `Expected exact ${rows} rows, got ${lines.length} at ${cols}x${rows} (${panelState})`);
 				for (let i = 0; i < lines.length; i++) {
 					const w = visibleWidth(lines[i]!);
-					assert.ok(w <= cols, `Line ${i} overflowed cols=${cols} with visibleWidth=${w}`);
+					assert.ok(w <= cols, `Line ${i} overflowed cols=${cols} with visibleWidth=${w} (${panelState})`);
 				}
 			},
 			{ runs: 80 },

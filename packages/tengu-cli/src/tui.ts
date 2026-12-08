@@ -63,6 +63,13 @@ export interface TenguTuiOptions {
 }
 
 export type SidebarMode = "live" | "graph" | "findings";
+export type PanelState = "open" | "minimized" | "closed";
+
+export function cyclePanelState(state: PanelState): PanelState {
+	if (state === "open") return "minimized";
+	if (state === "minimized") return "closed";
+	return "open";
+}
 
 const SIDEBAR_MODES: Array<{ id: SidebarMode; label: string }> = [
 	{ id: "live", label: "Live" },
@@ -95,6 +102,7 @@ const SLASH_COMMANDS = [
 	"/usage",
 	"/think",
 	"/sidebar",
+	"/minimize",
 	"/clear",
 	"/quit",
 ];
@@ -236,7 +244,7 @@ export class PickerModal implements Component {
 	public readonly footerHint: string;
 	public onSelect?: (item: PickerItem) => void;
 
-	constructor(title: string, items: PickerItem[], footerHint = "↑↓ / Wheel: Select   Enter: Choose   Esc: Close") {
+	constructor(title: string, items: PickerItem[], footerHint = "↑↓ / Wheel: Select   Enter: Choose   Esc/q: Close") {
 		this.title = title;
 		this.items = items;
 		this.footerHint = footerHint;
@@ -313,15 +321,42 @@ export class TenguCockpitApp implements Component {
 
 	private lastWidth = 100;
 	private headerHitAreas: { start: number; end: number; target: "sessions" | "models" | "sidebar" }[] = [];
+	private minimizedHitAreas: { start: number; end: number; action: "expand" | "close" }[] = [];
 	private lastHeight = 32;
 
 	public currentSession: LoadedSession;
 	public activeTaskId: number | null;
 	public activeEndpoint: ResolvedPiEndpoint | null;
 
-	public sidebarOpen = true;
+	public sidebarState: PanelState = "closed";
 	public sidebarMode: SidebarMode = "live";
 	public sidebarScroll = 0;
+
+	public get sidebarOpen(): boolean {
+		return this.sidebarState === "open";
+	}
+
+	public set sidebarOpen(open: boolean) {
+		this.sidebarState = open ? "open" : "closed";
+	}
+
+	public cycleSidebarState(): PanelState {
+		this.sidebarState = cyclePanelState(this.sidebarState);
+		this.setStatus(`Mission panel: ${this.sidebarState}`);
+		return this.sidebarState;
+	}
+
+	public toggleSidebarOpen(): PanelState {
+		this.sidebarState = this.sidebarState === "open" ? "closed" : "open";
+		this.setStatus(`Mission panel: ${this.sidebarState}`);
+		return this.sidebarState;
+	}
+
+	public minimizeSidebar(): PanelState {
+		this.sidebarState = this.sidebarState === "minimized" ? "open" : "minimized";
+		this.setStatus(`Mission panel: ${this.sidebarState}`);
+		return this.sidebarState;
+	}
 
 	public chatLines: string[] = [];
 	public chatHistory: string[] = [];
@@ -345,10 +380,10 @@ export class TenguCockpitApp implements Component {
 
 	public readonly promptInput = new Input({
 		prompt: "",
-		placeholder: "Ask Tengu to configure scope, tune workers, run a pentest, or type /help…",
+		placeholder: "Ask Tengu to configure scope, run a pentest, or type /help…",
 		placeholderStyle: (t) => theme.subtle(t),
 	});
-	public statusMessage = "Ready — type a message or /help · Ctrl+S Sessions · Ctrl+M Model · Ctrl+R Report";
+	public statusMessage = "Ready — /help for commands · Ctrl+B Mission · Ctrl+S Sessions · Ctrl+M Model";
 
 	public onOpenOverlay?: (kind: "sessions" | "models" | "report" | "rules" | "help" | "skills" | "detail", detail?: { title: string; markdown: string }) => void;
 	public onQuit?: () => void;
@@ -715,13 +750,24 @@ export class TenguCockpitApp implements Component {
 				const hit = this.headerHitAreas.find(({ start, end }) => event.x >= start && event.x < end);
 				if (hit) {
 					if (hit.target === "sidebar") {
-						this.sidebarOpen = !this.sidebarOpen;
-						this.onRenderNeeded?.();
+						this.cycleSidebarState();
 					} else {
 						this.onOpenOverlay?.(hit.target);
 					}
 					return { handled: true };
 				}
+			}
+			// Row 1 when minimized: clicking [×] closes, clicking elsewhere on strip expands
+			if (this.sidebarState === "minimized" && event.y === 1) {
+				const hit = this.minimizedHitAreas.find(({ start, end }) => event.x >= start && event.x < end);
+				if (hit?.action === "close") {
+					this.sidebarState = "closed";
+					this.setStatus("Mission panel: closed");
+				} else {
+					this.sidebarState = "open";
+					this.setStatus("Mission panel: open");
+				}
+				return { handled: true };
 			}
 			// Row 1 inside sidebar: clickable Live | Graph | Findings pills
 			if (this.sidebarOpen && event.y === 1 && event.x >= mainW + 1) {
@@ -788,8 +834,11 @@ export class TenguCockpitApp implements Component {
 			return true;
 		}
 		if (matchesKey(data, Key.ctrl("b"))) {
-			this.sidebarOpen = !this.sidebarOpen;
-			this.onRenderNeeded?.();
+			this.toggleSidebarOpen();
+			return true;
+		}
+		if (matchesKey(data, Key.shift("tab"))) {
+			this.cycleSidebarState();
 			return true;
 		}
 		if (matchesKey(data, Key.ctrl("p"))) {
@@ -806,7 +855,7 @@ export class TenguCockpitApp implements Component {
 		}
 		if (matchesKey(data, Key.tab)) {
 			if (this.handleTabCompletion()) return true;
-			if (this.sidebarOpen) {
+			if (this.sidebarState === "open" || this.sidebarState === "minimized") {
 				const idx = SIDEBAR_MODES.findIndex((m) => m.id === this.sidebarMode);
 				this.sidebarMode = SIDEBAR_MODES[(idx + 1) % SIDEBAR_MODES.length]!.id;
 				this.sidebarScroll = 0;
@@ -929,6 +978,7 @@ export class TenguCockpitApp implements Component {
 				this.onOpenOverlay?.("sessions");
 				return;
 			case "/model":
+			case "/models":
 				this.onOpenOverlay?.("models");
 				return;
 			case "/rules":
@@ -938,7 +988,8 @@ export class TenguCockpitApp implements Component {
 			case "/skills":
 				this.onOpenOverlay?.("skills");
 				return;
-			case "/tasks": {
+			case "/tasks":
+			case "/scope": {
 				const tasks = this.store.listTasks();
 				const companies = this.store.listCompanies();
 				const md = [
@@ -1062,9 +1113,24 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 				this.chatStream.showFullThinking = !this.chatStream.showFullThinking;
 				this.pushChatLine(theme.violet(`Expanded thinking display: ${this.chatStream.showFullThinking ? "ON" : "OFF"}`));
 				return;
-			case "/sidebar":
-				this.sidebarOpen = !this.sidebarOpen;
-				this.onRenderNeeded?.();
+			case "/sidebar": {
+				const arg = (rest[0] ?? "").toLowerCase();
+				if (arg === "open" || arg === "expand" || arg === "show") {
+					this.sidebarState = "open";
+					this.setStatus("Mission panel: open");
+				} else if (arg === "min" || arg === "minimize" || arg === "minimized") {
+					this.sidebarState = "minimized";
+					this.setStatus("Mission panel: minimized");
+				} else if (arg === "close" || arg === "closed" || arg === "hide") {
+					this.sidebarState = "closed";
+					this.setStatus("Mission panel: closed");
+				} else {
+					this.cycleSidebarState();
+				}
+				return;
+			}
+			case "/minimize":
+				this.minimizeSidebar();
 				return;
 			case "/bg":
 				this.triggerBackgroundRun();
@@ -1419,11 +1485,22 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 		const bodyH = Math.max(3, totalRows - 3);
 
 		const header = this.renderHeader(w);
-		const body = this.sidebarOpen ? this.renderSplitCockpit(w, bodyH) : this.renderChatColumn(w, bodyH);
+		let body: string[];
+		if (this.sidebarState === "open") {
+			body = this.renderSplitCockpit(w, bodyH);
+		} else if (this.sidebarState === "minimized") {
+			const stripRows = bodyH >= 8 ? 2 : 1;
+			const strip = this.renderMinimizedSidebar(w, stripRows);
+			const chatCol = this.renderChatColumn(w, Math.max(3, bodyH - strip.length));
+			body = [...strip, ...chatCol];
+		} else {
+			this.minimizedHitAreas = [];
+			body = this.renderChatColumn(w, bodyH);
+		}
 		const status = padRight(` ${theme.subtle("●")} ${theme.muted(this.statusMessage)}`, w);
 		const footer = theme.footerBg(
 			padRight(
-				` ${theme.keyHint("Enter")} Send  ${theme.keyHint("Esc")} Abort  ${theme.keyHint("Ctrl+S")} Sessions  ${theme.keyHint("Ctrl+M")} Model  ${theme.keyHint("Ctrl+R")} Report  ${theme.keyHint("Ctrl+B")} Sidebar  ${theme.keyHint("Ctrl+P")} Pause  ${theme.keyHint("Ctrl+C")} Quit`,
+				` ${theme.keyHint("Enter")} Send  ${theme.keyHint("Esc")} Abort  ${theme.keyHint("Ctrl+S")} Sessions  ${theme.keyHint("Ctrl+M")} Model  ${theme.keyHint("Ctrl+R")} Report  ${theme.keyHint("Ctrl+B")} Mission  ${theme.keyHint("Shift+Tab")} Panel  ${theme.keyHint("Ctrl+K")} Help  ${theme.keyHint("Ctrl+C")} Quit`,
 				w,
 			),
 		);
@@ -1452,7 +1529,12 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 		const brand = `${theme.brandBadge(" TENGU ")}  `;
 		const left = `${brand}${session}${runBadge}`;
 		const modelName = this.activeEndpoint ? `${theme.violet(this.activeEndpoint.model.id)} ${theme.subtle("▾")}` : theme.amber("no model");
-		const sideBtn = this.sidebarOpen ? theme.cyan("[Sidebar ▾]") : theme.muted("[Sidebar ▸]");
+		const sideBtn =
+			this.sidebarState === "open"
+				? theme.cyan("[Mission ▾]")
+				: this.sidebarState === "minimized"
+					? theme.amber("[Mission ▫]")
+					: theme.muted("[Mission ▸]");
 		const right = `${modelName}   ${sideBtn} `;
 
 		const gap = Math.max(1, width - visibleWidth(left) - visibleWidth(right));
@@ -1464,6 +1546,54 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 			{ start: sideStart, end: Math.min(width, sideStart + visibleWidth(sideBtn)), target: "sidebar" },
 		];
 		return theme.headerBg(padRight(`${left}${" ".repeat(gap)}${right}`, width));
+	}
+
+	private renderMinimizedSidebar(width: number, rows: number): string[] {
+		const modeLabel = SIDEBAR_MODES.find((m) => m.id === this.sidebarMode)?.label ?? "Live";
+		const task = this.activeTaskId != null ? this.store.getTask(this.activeTaskId) : null;
+		let summary = theme.subtle("idle");
+		if (task) {
+			const { snapshot, isBackground } = this.getEffectiveLiveStatus(task.id);
+			if (snapshot && (snapshot.status === "running" || snapshot.status === "paused")) {
+				const bg = isBackground ? ` BG:${snapshot.pid}` : "";
+				summary =
+					snapshot.status === "paused"
+						? theme.amber(`⏸ R${snapshot.round}/${snapshot.maxRounds}${bg}`)
+						: theme.emerald(`▶ R${snapshot.round}/${snapshot.maxRounds} ${snapshot.tokensPerSec}t/s${bg}`);
+			} else {
+				const findings = this.store.listFindings(task.id).length;
+				const cov = this.store.getAssetCoverage(task.id);
+				summary = theme.muted(`Task #${task.id} · ${findings} findings · ${cov.tested}/${cov.total} assets`);
+			}
+		}
+
+		const left = ` ${theme.subtle("▫")} ${theme.muted(`Mission · ${modeLabel}`)} ${theme.subtle("·")} ${summary}`;
+		const expandLabel = theme.cyan("▾ Expand");
+		const closeLabel = theme.subtle("× Close");
+		const right = `${expandLabel}  ${closeLabel} `;
+		const leftW = visibleWidth(left);
+		const rightW = visibleWidth(right);
+
+		let row1: string;
+		if (leftW + rightW + 2 <= width) {
+			const gap = width - leftW - rightW;
+			const expandStart = leftW + gap;
+			const expandEnd = expandStart + visibleWidth(expandLabel);
+			const closeStart = expandEnd + 2;
+			const closeEnd = closeStart + visibleWidth(closeLabel);
+			this.minimizedHitAreas = [
+				{ start: expandStart, end: expandEnd, action: "expand" },
+				{ start: closeStart, end: closeEnd, action: "close" },
+			];
+			row1 = padRight(`${left}${" ".repeat(gap)}${right}`, width);
+		} else {
+			this.minimizedHitAreas = [{ start: 0, end: width, action: "expand" }];
+			row1 = padRight(left, width);
+		}
+
+		if (rows <= 1) return [row1];
+		const divider = theme.border("─".repeat(width));
+		return [row1, divider];
 	}
 
 	private renderSplitCockpit(width: number, height: number): string[] {
@@ -1633,7 +1763,7 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 		this.sidebarScroll = Math.min(this.sidebarScroll, maxScroll);
 		const panel = renderPanel({
 			title,
-			subtitle: "Tab to switch",
+			subtitle: "Tab: mode · Shift+Tab: min",
 			lines: wrapped.slice(this.sidebarScroll, this.sidebarScroll + innerH),
 			width,
 			height: panelH,
@@ -1812,21 +1942,27 @@ export function startTenguTui(options: TenguTuiOptions): TenguCockpitApp {
 				"Just **talk naturally** to configure scope, workers, constraints, intercept rules, or launch background pentests.",
 				"",
 				"### Keyboard Shortcuts",
-				"- `Enter` — Send message or slash command",
-				"- `Esc` — Abort streaming response / close overlay",
-				"- `↑ / ↓` — Prompt history",
-				"- `PgUp / PgDn` or **Trackpad Wheel** — Scroll chat or right sidebar",
-				"- `Tab` — Cycle Mission Sidebar (`Live` · `Graph` · `Findings`)",
-				"- `Ctrl+B` — Toggle Mission Sidebar",
-				"- `Ctrl+S` — Session Switcher (persistent JSONL sessions)",
-				"- `Ctrl+M` — Pi Model Switcher",
-				"- `Ctrl+R` — Rendered Markdown Report Preview (`f` format, `w` save)",
-				"- `Ctrl+G` — 3-Layer Intercept Rules",
-				"- `Ctrl+P` — Pause / Resume active engagement",
-				"- `Ctrl+C` — Quit (background daemons keep running)",
+				"- `Enter` — Send message or slash command (`Shift+Enter` / `Ctrl+J` for newline)",
+				"- `Esc` — Abort streaming response / clear input / close overlay",
+				"- `↑ / ↓` — Prompt history (or recall queued message when input is empty)",
+				"- `PgUp / PgDn` / `Shift+↑↓` / **Trackpad Wheel** — Scroll chat or Mission sidebar",
+				"- `Ctrl+B` — Toggle Mission panel (open ↔ closed; default closed for fullscreen chat)",
+				"- `Shift+Tab` — Cycle Mission panel (`open → minimized → closed`)",
+				"- `Tab` — Complete `/command`, or cycle Mission tab (`Live` · `Graph` · `Findings`) when visible",
+				"- `Ctrl+S` — Session Switcher (`/sessions`)",
+				"- `Ctrl+M` — Pi Model Switcher (`/model`)",
+				"- `Ctrl+R` — Rendered Markdown Report Preview (`/report`; `f` format, `w` save)",
+				"- `Ctrl+G` — 3-Layer Intercept Rules (`/rules`)",
+				"- `Ctrl+P` — Pause / Resume active engagement (`/pause`, `/resume`)",
+				"- `Ctrl+T` — Toggle expanded thinking display (`/think`)",
+				"- `Ctrl+K` — Help & Shortcuts (`/help`)",
+				"- `Ctrl+U` — Clear prompt input",
+				"- `Ctrl+C` / `Ctrl+D` (×2) — Quit (background daemons keep running)",
 				"",
 				"### Slash Commands",
-				"`/new` · `/sessions` · `/model` · `/bg` · `/pause` · `/stop` · `/report` · `/rules` · `/skills` · `/think` · `/clear` · `/quit`",
+				"- **Workspace & Overlays:** `/sessions` · `/new` · `/model` · `/report` · `/rules` · `/skills` · `/tasks` (`/scope`) · `/evidence` · `/traffic` · `/approvals` · `/usage` · `/help`",
+				"- **Panels & Display:** `/sidebar [open|min|close]` · `/minimize` · `/think` · `/clear`",
+				"- **Engagement & Context:** `/bg` · `/continue` · `/pause` · `/resume` · `/stop` · `/attach <file>` · `/compact` · `/retry` · `/quit`",
 			].join("\n");
 			openScrollableModal("Help & Shortcuts", [], undefined, md);
 		}
@@ -1864,7 +2000,7 @@ export function startTenguTui(options: TenguTuiOptions): TenguCockpitApp {
 	tui.addInputListener((data) => {
 		if (activeOverlay) {
 			if (isKeyRelease(data)) return undefined;
-			if (matchesKey(data, Key.escape) || (activeScrollModal && (data === "q" || data === "Q"))) {
+			if (matchesKey(data, Key.escape) || data === "q" || data === "Q") {
 				closeOverlay();
 				return { consume: true };
 			}

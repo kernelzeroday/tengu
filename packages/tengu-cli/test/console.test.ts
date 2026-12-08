@@ -217,10 +217,21 @@ test("End-to-end TuiAltScreen routes prompt typing, Tab sidebar switch, SGR whee
 
 		await new Promise((r) => setTimeout(r, 35));
 
-		// Live telemetry renders in header & sidebar
-		const frame = app.render(120).join("\n");
-		assert.ok(frame.includes("42.5t/s"));
-		assert.ok(frame.includes("worker-10"));
+		// Chat is fullscreen by default (Mission panel closed)
+		assert.equal(app.sidebarState, "closed");
+		assert.equal(app.sidebarOpen, false);
+
+		// Live telemetry still renders in header when closed
+		const closedFrame = app.render(120).join("\n");
+		assert.ok(closedFrame.includes("42.5t/s"));
+		assert.ok(!closedFrame.includes("worker-10"), "Sidebar content should not render when closed");
+
+		// Ctrl+B opens Mission sidebar -> live telemetry renders in sidebar too
+		onInputCb!("\x02");
+		assert.equal(app.sidebarState, "open");
+		assert.equal(app.sidebarOpen, true);
+		const openFrame = app.render(120).join("\n");
+		assert.ok(openFrame.includes("worker-10"));
 
 		// Typing goes straight into promptInput (no vi mode, focused by default!)
 		onInputCb!("h");
@@ -237,8 +248,21 @@ test("End-to-end TuiAltScreen routes prompt typing, Tab sidebar switch, SGR whee
 		onInputCb!("\x1b[<65;100;10M");
 		assert.ok(app.sidebarScroll >= 0);
 
-		// Ctrl+B collapses sidebar
+		// Shift+Tab cycles open -> minimized -> closed -> open
+		onInputCb!("\x1b[Z");
+		assert.equal(app.sidebarState, "minimized");
+		const minFrame = app.render(120).join("\n");
+		assert.ok(minFrame.includes("Mission · Findings"));
+		assert.ok(minFrame.includes("Expand"));
+
+		onInputCb!("\x1b[Z");
+		assert.equal(app.sidebarState, "closed");
+
+		// Ctrl+B opens from closed, then toggles back to closed
 		onInputCb!("\x02");
+		assert.equal(app.sidebarState, "open");
+		onInputCb!("\x02");
+		assert.equal(app.sidebarState, "closed");
 		assert.equal(app.sidebarOpen, false);
 
 		tui.stop();
@@ -487,12 +511,12 @@ test("Narrow terminal resize (60x18, 80x22, 140x40) stays within exact viewport 
 				initialTaskId: task.id,
 				getRows: () => rows,
 			});
-			for (const open of [true, false]) {
-				sizedApp.sidebarOpen = open;
+			for (const state of ["closed", "minimized", "open"] as const) {
+				sizedApp.sidebarState = state;
 				const lines = sizedApp.render(cols);
-				assert.equal(lines.length, rows, `Expected ${rows} rows at ${cols}x${rows}`);
+				assert.equal(lines.length, rows, `Expected ${rows} rows at ${cols}x${rows} (${state})`);
 				for (const line of lines) {
-					assert.ok(visibleWidth(line) <= cols, `Overflow at ${cols}x${rows}: ${visibleWidth(line)}`);
+					assert.ok(visibleWidth(line) <= cols, `Overflow at ${cols}x${rows} (${state}): ${visibleWidth(line)}`);
 				}
 			}
 			const modal = new ScrollableModal("Narrow Modal", ["Long line ".repeat(20)]);
@@ -573,6 +597,66 @@ test("Sparkle TUI patterns: deterministic RGB shimmer, transient error classific
 		assert.equal(calls, 2, "Expected 1 transient failure followed by 1 successful retry");
 		assert.equal(app.lastFailedPrompt, null);
 		assert.ok(app.chatLines.join("\n").includes("Recovered after retry!"));
+	} finally {
+		store.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Slash-command overlay parity, /sidebar 3-state commands, and Esc/q overlay close", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "tengu-slash-"));
+	const store = new SqliteTenguStore(":memory:");
+	try {
+		const task = store.createTask({ name: "Slash Audit" });
+		const app = new TenguCockpitApp({
+			store,
+			intercept: new InterceptEngine({ store }),
+			tenguHome: dir,
+			initialTaskId: task.id,
+			getRows: () => 28,
+		});
+
+		const opened: string[] = [];
+		app.onOpenOverlay = (kind, detail) => {
+			opened.push(detail ? `${kind}:${detail.title}` : kind);
+		};
+
+		const overlayCommands = [
+			["/sessions", "sessions"],
+			["/model", "models"],
+			["/models", "models"],
+			["/report", "report"],
+			["/rules", "rules"],
+			["/skills", "skills"],
+			["/tasks", "detail:Tasks & Scope"],
+			["/scope", "detail:Tasks & Scope"],
+			["/evidence", `detail:Evidence — Task #${task.id}`],
+			["/traffic", `detail:Recorded Traffic (Redacted) — Task #${task.id}`],
+			["/approvals", "detail:Approval & Intercept Decision History"],
+			["/usage", `detail:Usage & Cost — Task #${task.id}`],
+			["/help", "help"],
+		] as const;
+
+		for (const [cmd, expected] of overlayCommands) {
+			opened.length = 0;
+			await app.submitPrompt(cmd);
+			assert.deepEqual(opened, [expected], `Command ${cmd} should open ${expected}`);
+		}
+
+		// /sidebar 3-state commands + /minimize
+		assert.equal(app.sidebarState, "closed");
+		await app.submitPrompt("/sidebar");
+		assert.equal(app.sidebarState, "open");
+		await app.submitPrompt("/sidebar");
+		assert.equal(app.sidebarState, "minimized");
+		await app.submitPrompt("/sidebar");
+		assert.equal(app.sidebarState, "closed");
+		await app.submitPrompt("/sidebar open");
+		assert.equal(app.sidebarState, "open");
+		await app.submitPrompt("/minimize");
+		assert.equal(app.sidebarState, "minimized");
+		await app.submitPrompt("/sidebar close");
+		assert.equal(app.sidebarState, "closed");
 	} finally {
 		store.close();
 		rmSync(dir, { recursive: true, force: true });
