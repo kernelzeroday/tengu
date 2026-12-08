@@ -525,7 +525,13 @@ async function main(): Promise<void> {
 
 	if (cmd === "rpc") {
 		void startMcpConnect();
-		startJsonRpcServer(store, orchestrator, () => mcpBridge.disconnectAll());
+		startJsonRpcServer(store, orchestrator, async () => {
+			try {
+				await mcpReady?.catch(() => {});
+			} finally {
+				await mcpBridge.disconnectAll().catch(() => {});
+			}
+		});
 		return;
 	}
 
@@ -622,8 +628,8 @@ async function main(): Promise<void> {
 					process.on("SIGUSR1", handlePause);
 					process.on("SIGTERM", handleStop);
 					process.on("SIGINT", handleStop);
+					const mcpPromise = startMcpConnect();
 					try {
-						void startMcpConnect();
 						const result = stopRequested ? null : await orchestrator.runTask(taskId, { maxRounds });
 						if (result) console.log(JSON.stringify(result, null, 2));
 					} finally {
@@ -631,8 +637,10 @@ async function main(): Promise<void> {
 						process.off("SIGTERM", handleStop);
 						process.off("SIGINT", handleStop);
 						// Disconnect MCP servers so the detached background process can exit —
-						// open MCP sockets otherwise keep the event loop alive.
+						// open MCP sockets otherwise keep the event loop alive. Wait for the
+						// in-flight connect first so servers still connecting get closed too.
 						try {
+							await mcpPromise.catch(() => {});
 							await mcpBridge.disconnectAll();
 						} catch (err) {
 							console.error(`[mcp] disconnect error: ${err instanceof Error ? err.message : String(err)}`);

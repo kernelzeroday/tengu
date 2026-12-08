@@ -23,7 +23,6 @@ import {
 	runKatana,
 	runNaabu,
 	runMsfvenom,
-	runRea,
 	runSearchsploit,
 	runShodanCli,
 	runSubfinder,
@@ -2046,75 +2045,6 @@ export class TenguToolSet {
 	}
 
 
-	private reaInspect(): AgentTool<any> {
-		return makeTool(
-			"rea_inspect",
-			"REA Artifact Inspector",
-			"Inspect a local binary/artifact via the `rea` reverse-engineering CLI (artifact identity + observations, byte-entropy analysis, or overview analysis). Safe — no target interaction. Note: deep `analyze` requires Ghidra/Hopper/IDA/Kuna providers; those are reported when missing.",
-			"parallel",
-			{
-				target: { type: "string", description: "Local file or directory path to inspect" },
-				command: { type: "string", description: "Subcommand to run: 'inspect-artifact' (default, works with no providers) | 'inspect-byte-entropy' | 'analyze' (requires providers — honest error when missing)" },
-				timeout_sec: { type: "number", description: "Timeout in seconds (5-300, default 60)" },
-			},
-			["target"],
-			async (p) => {
-				const target = String(p.target ?? "").trim();
-				const action = typeof p.command === "string" && p.command.trim() ? p.command.trim() as "inspect-artifact" | "inspect-byte-entropy" | "analyze" : "inspect-artifact";
-				const res = await runRea({
-					action,
-					target,
-					timeoutSec: p.timeout_sec != null ? Number(p.timeout_sec) : 60,
-				});
-				if (!res.ok && !res.parsed) {
-					return fail(res.stderr || `rea ${action} failed (exit ${res.exitCode})`);
-				}
-				if (!res.ok) {
-					// Analysis-level failure (e.g. missing providers). Surface honestly as a failed tool.
-					const msg = res.warnings.length > 0 ? res.warnings[res.warnings.length - 1] : "";
-					return fail(msg || res.stderr || `rea ${action} failed (exit ${res.exitCode})`);
-				}
-				const out: Record<string, unknown> = {
-					command: res.action,
-					target: res.target,
-					exit_code: res.exitCode,
-					duration_ms: res.durationMs,
-				};
-				if (res.parsed && typeof res.parsed === "object") {
-					const nr = (res.parsed as Record<string, unknown>)["normalized_result"] as Record<string, unknown> | undefined;
-					const subject = (res.parsed as Record<string, unknown>)["subject"] as Record<string, unknown> | undefined;
-					const evidenceId = (res.parsed as Record<string, unknown>)["evidence_id"];
-					const provider = (res.parsed as Record<string, unknown>)["provider"] as Record<string, unknown> | undefined;
-					out.evidence_id = evidenceId;
-					out.provider = provider?.["id"];
-					out.subject = subject
-						? { name: subject["name"], format: (subject["identity"] as Record<string, unknown> | undefined)?.["format"], kind: (subject["identity"] as Record<string, unknown> | undefined)?.["kind"] }
-						: undefined;
-					if (nr && typeof nr === "object") {
-						out.observations = Array.isArray(nr.observations) ? nr.observations.slice(0, 8) : undefined;
-						out.hypotheses = Array.isArray(nr.hypotheses) ? nr.hypotheses.slice(0, 8) : undefined;
-						out.next_probes = Array.isArray(nr.next_probes) ? nr.next_probes.slice(0, 8) : undefined;
-						out.coverage = nr.coverage;
-					}
-					// Entropy shape: surface file_entropy + runs directly
-					if (res.action === "inspect-byte-entropy" && nr && typeof nr === "object") {
-						out.file_entropy = nr.file_entropy;
-						out.thresholds = nr.thresholds;
-						out.runs = Array.isArray(nr.runs) ? nr.runs.slice(0, 12) : undefined;
-						out.file_bytes = (nr.artifact as Record<string, unknown> | undefined)?.["bytes"];
-					}
-				}
-				if (res.warnings.length > 0) {
-					out.warnings = res.warnings.slice(0, 3);
-				}
-				if (res.stderr.trim()) {
-					out.stderr = res.stderr.trim().slice(0, 2_000);
-				}
-				return ok(out);
-			},
-		);
-	}
-
 	private msfvenomGenerate(): AgentTool<any> {
 		return makeTool(
 			"msfvenom_generate",
@@ -2571,7 +2501,6 @@ export class TenguToolSet {
 			this.msfvenomGenerate(),
 			this.shodanLookup(),
 			this.exploitdbSearch(),
-			this.reaInspect(),
 			this.httpxProbe(),
 			this.naabuScan(),
 			this.katanaCrawl(),

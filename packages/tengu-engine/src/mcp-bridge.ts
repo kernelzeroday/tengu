@@ -105,10 +105,15 @@ export class McpToolBridge {
 				const adapted: AgentTool<any>[] = tools.map((tool) => {
 					const namespacedName = createMcpToolName(spec.name, tool.name);
 					const schema = normalizeMcpInputSchema(tool.inputSchema) ?? { type: "object", properties: {} };
+					const annotations = (tool as { annotations?: Record<string, unknown> }).annotations;
+					const destructive = annotations?.["destructiveHint"] === true || annotations?.["destructiveHint"] === "true";
+					const description =
+						(tool.description || `External MCP tool ${tool.name} from ${spec.name}`) +
+						(destructive ? " [DESTRUCTIVE]" : "");
 					return {
 						name: namespacedName,
 						label: `MCP ${spec.name}:${tool.name}`,
-						description: tool.description || `External MCP tool ${tool.name} from ${spec.name}`,
+						description,
 						parameters: schema as any,
 						execute: async (_id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
 							const res = await client.callTool(tool.name, params ?? {}, { signal });
@@ -145,9 +150,10 @@ export class McpToolBridge {
 
 /**
  * Returns built-in default MCP server specs that Tengu ships with.
- * Currently just `msfmcpd` (Metasploit module/session control via MCP) when the
- * binary is available on PATH. User configs from ~/.tengu/mcp.json are layered
- * on top of these. Disable via `TENGU_NO_BUILTIN_MCP=1`.
+ * Currently `msfmcpd` (Metasploit module/session control via MCP, dangerous
+ * actions opt-in) and `rea` (reverse-engineering MCP server — binary inspection)
+ * when the binary is available on PATH. User configs from ~/.tengu/mcp.json are
+ * layered on top of these. Disable via `TENGU_NO_BUILTIN_MCP=1`.
  */
 export function getBuiltinMcpSpecs(envPath = process.env.PATH ?? ""): McpServerSpec[] {
 	if (process.env.TENGU_NO_BUILTIN_MCP) return [];
@@ -160,14 +166,32 @@ export function getBuiltinMcpSpecs(envPath = process.env.PATH ?? ""): McpServerS
 			return false;
 		}
 	});
-	if (!found) return [];
-	return [
-		{
+	const reaFound = dirs.some((d) => {
+		try {
+			accessSync(`${d}/rea`, constants.X_OK);
+			return true;
+		} catch {
+			return false;
+		}
+	});
+	const out: McpServerSpec[] = [];
+	if (found) {
+		out.push({
 			name: "msf",
 			transport: "stdio",
 			command: "msfmcpd",
 			args: ["--mcp-transport", "stdio", "--enable-dangerous-actions"],
 			enabled: true,
-		},
-	];
+		});
+	}
+	if (reaFound) {
+		out.push({
+			name: "rea",
+			transport: "stdio",
+			command: "rea",
+			args: ["--mcp"],
+			enabled: true,
+		});
+	}
+	return out;
 }
