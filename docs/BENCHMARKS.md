@@ -4,6 +4,8 @@ Tengu uses a unified, containerized Podman benchmark harness (`e2e/bench/runner.
 
 ## Running Benchmarks
 
+Reports default to `~/Documents/tengu-bench/<bench>-<profile>-<timestamp>/` (not `/tmp`), but `--out <dir>` still overrides. `e2e/bench/history.jsonl` appends a compact record on every run.
+
 ```bash
 # List all available benchmarks
 node e2e/bench/runner.ts --list

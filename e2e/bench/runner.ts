@@ -9,7 +9,7 @@
 
 import { spawn } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dvgaAdapter } from "./adapters/dvga.ts";
@@ -87,7 +87,14 @@ function parseArgs(argv: string[]) {
 		maxWorkers: out.maxWorkers ?? preset.maxWorkers,
 		maxTurns: out.maxTurns ?? preset.maxTurns,
 		timeoutMin: out.timeoutMin ?? preset.timeoutMin,
-		outDir: out.outDir ?? join(tmpdir(), `tengu-bench-${out.bench}-${Date.now()}`),
+		outDir:
+			out.outDir ??
+			join(
+				homedir(),
+				"Documents",
+				"tengu-bench",
+				`${out.bench}-${out.profile}-${new Date().toISOString().replace(/[:.]/g, "-").replace("T", "_")}`,
+			),
 	};
 }
 
