@@ -47,6 +47,7 @@ const KNOWN_HOST_TOOLS: Array<Omit<HostToolInfo, "path">> = [
 	// Scanners
 	{ name: "nuclei", category: "scanner", note: "Template-based vulnerability scanner" },
 	{ name: "searchsploit", category: "scanner", note: "Local Exploit-DB search (keyword/CVE)" },
+	{ name: "rea", category: "runtime", note: "Reverse-engineering CLI — artifact identity/observations, byte entropy, overview analysis (Ghidra/Hopper/IDA/Kuna providers optional)" },
 	{ name: "interactsh-client", category: "scanner", note: "OOB callback & blind vulnerability verification client" },
 	{ name: "sqlmap", category: "scanner", note: "SQL injection verification tool" },
 	{ name: "nikto", category: "scanner", note: "Web server scanner" },
