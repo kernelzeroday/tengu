@@ -2,6 +2,7 @@ export * from "./archive.ts";
 export * from "./docx.ts";
 export * from "./enrich.ts";
 export * from "./evidence.ts";
+export * from "./exploitdb.ts";
 export * from "./honeypot.ts";
 export * from "./hosttools.ts";
 export * from "./http-ops.ts";

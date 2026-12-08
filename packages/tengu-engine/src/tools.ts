@@ -23,6 +23,7 @@ import {
 	runKatana,
 	runNaabu,
 	runMsfvenom,
+	runSearchsploit,
 	runShodanCli,
 	runSubfinder,
 	type ShodanAction,
@@ -35,6 +36,7 @@ import { checkTargetScope, type AssetKind, type AssetNode, type Finding, type In
 import { dispatchChainIntent } from "./chain.ts";
 import { checkDimensionZeroYield, inferDimension, normalizeDimension } from "./dimension.ts";
 import { fallbackCurateFinding, type FindingCuratorFn } from "./finding-curator.ts";
+import { buildServiceFingerprints, persistServiceFingerprints } from "./service-fingerprint.ts";
 import { findSkill, formatSkillIndex, renderSkillPlaybook } from "./skills.ts";
 
 export interface RuntimeConfigPatch {
@@ -2007,6 +2009,41 @@ export class TenguToolSet {
 		);
 	}
 
+	private exploitdbSearch(): AgentTool<any> {
+		return makeTool(
+			"exploitdb_search",
+			"Exploit Database Search",
+			"Search the local Exploit-DB (searchsploit) for exploits by keyword/CVE. Returns normalized exploit metadata. Safe, no target interaction.",
+			"parallel",
+			{
+				term: { type: "string", description: "Search keywords (e.g. 'Apache Struts 2.0', 'OpenSSH 8')" },
+				exclude: { type: "string", description: "Exclude terms from results (pipe-separated, e.g. 'dos' or 'dos|/local/')" },
+				cve: { type: "string", description: "Search by CVE instead of term (e.g. '2021-44228' or 'CVE-2021-44228')" },
+				max_results: { type: "number", description: "Maximum number of results to return (default 15)" },
+				timeout_sec: { type: "number", description: "Timeout in seconds (5-120, default 30)" },
+			},
+			["term"],
+			async (p) => {
+				const res = await runSearchsploit({
+					term: String(p.term ?? ""),
+					exclude: typeof p.exclude === "string" ? p.exclude : undefined,
+					cve: typeof p.cve === "string" ? p.cve : undefined,
+					maxResults: p.max_results != null ? Number(p.max_results) : undefined,
+					timeoutSec: p.timeout_sec != null ? Number(p.timeout_sec) : undefined,
+				});
+				if (!res.ok && res.results.length === 0) {
+					return fail(res.stderr || `searchsploit failed (exit ${res.exitCode})`);
+				}
+				return ok({
+					results: res.results,
+					total_count: res.totalCount,
+					duration_ms: res.durationMs,
+					...(res.warnings.length > 0 ? { warnings: res.warnings } : {}),
+				});
+			},
+		);
+	}
+
 
 	private msfvenomGenerate(): AgentTool<any> {
 		return makeTool(
@@ -2101,17 +2138,48 @@ export class TenguToolSet {
 				const targets = Array.isArray(p.targets) ? p.targets.map(String) : [];
 				const scopeErr = this.assertTargetsInScope(targets);
 				if (scopeErr) return fail(scopeErr);
-				return ok(
-					await runHttpx({
-						targets,
-						followRedirects: Boolean(p.follow_redirects),
-						techDetect: p.tech_detect !== false,
-						timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 60,
-						store: this.ctx.store,
-						taskId: this.ctx.taskId,
-						persistAssets: p.persist_assets !== false,
-					}),
-				);
+				const res = await runHttpx({
+					targets,
+					followRedirects: Boolean(p.follow_redirects),
+					techDetect: p.tech_detect !== false,
+					timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 60,
+					store: this.ctx.store,
+					taskId: this.ctx.taskId,
+					persistAssets: p.persist_assets !== false,
+				});
+				if (this.ctx.taskId != null && p.persist_assets !== false && res.records.length > 0) {
+					try {
+						const fps = buildServiceFingerprints(
+							res.records.map((r) => {
+								let parsedPort = r.port ? Number(r.port) : Number.NaN;
+								let protocol = "http";
+								try {
+									const u = new URL(r.url);
+									protocol = u.protocol.replace(":", "") || "http";
+									if (!Number.isFinite(parsedPort)) {
+										parsedPort = u.port ? Number(u.port) : protocol === "https" ? 443 : 80;
+									}
+								} catch {
+									if (!Number.isFinite(parsedPort)) parsedPort = 80;
+								}
+								return {
+									host: r.url || r.host || "",
+									port: parsedPort,
+									protocol,
+									serverHeader: r.webserver,
+									techHeaders: r.tech,
+									title: r.title,
+								};
+							}),
+						);
+						if (fps.length > 0) {
+							persistServiceFingerprints(this.ctx.store, this.ctx.taskId, fps);
+						}
+					} catch {
+						// Fail-open on fingerprint persistence
+					}
+				}
+				return ok(res);
 			},
 		);
 	}
@@ -2135,18 +2203,33 @@ export class TenguToolSet {
 				const targets = Array.isArray(p.targets) ? p.targets.map(String) : [];
 				const scopeErr = this.assertTargetsInScope(targets);
 				if (scopeErr) return fail(scopeErr);
-				return ok(
-					await runNaabu({
-						targets,
-						ports: p.ports ? String(p.ports) : undefined,
-						topPorts: p.top_ports ? String(p.top_ports) : undefined,
-						rate: p.rate ? Number(p.rate) : undefined,
-						timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 90,
-						store: this.ctx.store,
-						taskId: this.ctx.taskId,
-						persistAssets: p.persist_assets !== false,
-					}),
-				);
+				const res = await runNaabu({
+					targets,
+					ports: p.ports ? String(p.ports) : undefined,
+					topPorts: p.top_ports ? String(p.top_ports) : undefined,
+					rate: p.rate ? Number(p.rate) : undefined,
+					timeoutSec: p.timeout_sec ? Number(p.timeout_sec) : 90,
+					store: this.ctx.store,
+					taskId: this.ctx.taskId,
+					persistAssets: p.persist_assets !== false,
+				});
+				if (this.ctx.taskId != null && p.persist_assets !== false && res.records.length > 0) {
+					try {
+						const fps = buildServiceFingerprints(
+							res.records.map((r) => ({
+								host: r.host,
+								port: r.port,
+								protocol: r.protocol,
+							})),
+						);
+						if (fps.length > 0) {
+							persistServiceFingerprints(this.ctx.store, this.ctx.taskId, fps);
+						}
+					} catch {
+						// Fail-open on fingerprint persistence
+					}
+				}
+				return ok(res);
 			},
 		);
 	}
@@ -2417,6 +2500,7 @@ export class TenguToolSet {
 			this.subfinderEnum(),
 			this.msfvenomGenerate(),
 			this.shodanLookup(),
+			this.exploitdbSearch(),
 			this.httpxProbe(),
 			this.naabuScan(),
 			this.katanaCrawl(),

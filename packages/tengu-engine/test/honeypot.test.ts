@@ -20,10 +20,14 @@ import {
 	buildHoneypotNudges,
 	buildHoneypotPromptBlock,
 	buildPlannerPrompt,
+	buildServiceFingerprints,
 	buildWorkerPrompt,
 	computeDeterministicScorecard,
+	extractHoneypotTokens,
 	HoneypotAssessmentManager,
+	lookupServiceFingerprint,
 	parseHoneypotLlmJson,
+	persistServiceFingerprints,
 	propagateHoneypotAssessment,
 	TenguToolSet,
 } from "../src/index.ts";
@@ -355,6 +359,86 @@ test("HoneypotAssessmentManager caches per task+host and lazy insert_assets hook
 
 		const betaAsset = store.listAssets({ taskId: task.id }).find((a) => a.value === "https://beta.example.test")!;
 		assert.equal((betaAsset.metadata.honeypotRisk as Record<string, unknown>)?.verdict, "clear");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("extractHoneypotTokens scans banners, bodies, httpx tech, and Shodan, and prompts include honeypot filtering & service fingerprint step", async () => {
+	assert.deepEqual(
+		extractHoneypotTokens("SSH-2.0-Cowrie_2.5.0 / OpenCanary on T-Pot"),
+		["cowrie", "opencanary", "t-pot"],
+	);
+	assert.deepEqual(extractHoneypotTokens("nginx/1.24.0 Ubuntu"), []);
+
+	// gatherHoneypotObservation scans httpxTech + headers + banners + bodies
+	const obs = await gatherHoneypotObservation("https://tech-trap.example.test", {
+		budgetMs: 5_000,
+		httpxTech: ["Glastopf:3.1", "HFish"],
+		deps: {
+			resolveDns: async () => "203.0.113.88",
+			shodanHost: async () => ({
+				ok: false,
+				action: "host",
+				target: "203.0.113.88",
+				stdout: "",
+				stderr: "unavailable",
+				exitCode: 1,
+				discoveredPorts: [],
+				discoveredHostnames: [],
+			}),
+			naabuTopPorts: async () => ({ available: true, ports: [80, 22] }),
+			httpFetch: async () => ({
+				status: 200,
+				headers: { server: "nginx/1.24.0", "x-powered-by": "Dionaea" },
+				body: "<html><body>Welcome</body></html>",
+			}),
+			grabBanner: async () => "SSH-2.0-Kippo_0.9",
+			tlsxProbe: async () => ({ available: false }),
+		},
+	});
+	assert.ok(obs.iocKeywords.includes("glastopf"));
+	assert.ok(obs.iocKeywords.includes("hfish"));
+	assert.ok(obs.iocKeywords.includes("dionaea"));
+	assert.ok(obs.iocKeywords.includes("kippo"));
+
+	// computeDeterministicScorecard also catches tokens in httpxTech even if iocKeywords wasn't pre-populated
+	const scorecard = computeDeterministicScorecard(
+		makeObs({
+			iocKeywords: [],
+			httpxTech: ["OpenCanary"],
+			coherenceMismatches: 1,
+		}),
+	);
+	assert.equal(scorecard.verdict, "suspicious");
+	assert.ok(scorecard.evidence.some((e) => e.includes("opencanary")));
+
+	// Prompts include service fingerprint step and honeypot filtering guidance
+	const dir = mkdtempSync(join(tmpdir(), "tengu-prompt-fp-"));
+	try {
+		const store = new SqliteTenguStore(join(dir, "tengu.db"));
+		const task = store.createTask({ name: "Prompt & Fingerprint Check" });
+		const plannerPrompt = buildPlannerPrompt(task);
+		const workerPrompt = buildWorkerPrompt(task, 1, "Enumerate services");
+		assert.ok(plannerPrompt.includes("Service fingerprint step"));
+		assert.ok(plannerPrompt.includes("Honeypot filtering"));
+		assert.ok(workerPrompt.includes("Service fingerprint step"));
+
+		// Quick round-trip of service fingerprint persistence & lookup via store facts/assets
+		const fps = buildServiceFingerprints([
+			{
+				host: "https://app.example.test:443",
+				port: 443,
+				serverHeader: "nginx/1.24.0",
+				techHeaders: ["PHP:8.2.1"],
+			},
+		]);
+		assert.equal(fps.length, 1);
+		assert.equal(fps[0]!.fingerprint, "nginx/1.24.0");
+		persistServiceFingerprints(store, task.id, fps);
+		const found = lookupServiceFingerprint(store, task.id, "app.example.test", 443);
+		assert.equal(found?.fingerprint, "nginx/1.24.0");
+		assert.ok(found?.shodanQuery.includes("product:nginx"));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

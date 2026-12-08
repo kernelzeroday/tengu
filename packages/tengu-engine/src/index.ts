@@ -10,6 +10,7 @@ export * from "./live-status.ts";
 export * from "./llm-pool.ts";
 export * from "./orchestrator.ts";
 export * from "./prompts.ts";
+export * from "./service-fingerprint.ts";
 export * from "./skills.ts";
 export * from "./tools.ts";
 export * from "./verification-depth.ts";

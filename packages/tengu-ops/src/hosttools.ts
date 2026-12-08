@@ -46,6 +46,7 @@ const KNOWN_HOST_TOOLS: Array<Omit<HostToolInfo, "path">> = [
 	{ name: "grpcurl", category: "web", note: "gRPC inspection & invocation" },
 	// Scanners
 	{ name: "nuclei", category: "scanner", note: "Template-based vulnerability scanner" },
+	{ name: "searchsploit", category: "scanner", note: "Local Exploit-DB search (keyword/CVE)" },
 	{ name: "interactsh-client", category: "scanner", note: "OOB callback & blind vulnerability verification client" },
 	{ name: "sqlmap", category: "scanner", note: "SQL injection verification tool" },
 	{ name: "nikto", category: "scanner", note: "Web server scanner" },

@@ -36,6 +36,7 @@ export interface HoneypotObservation {
 	coherenceMismatches: number;
 	banners: HoneypotBanner[];
 	httpBodies: string[];
+	httpxTech?: string[];
 	iocKeywords: string[];
 	shodan: HoneypotShodanFacts;
 	fetchErrors: string[];
@@ -69,6 +70,8 @@ export interface GatherHoneypotOptions {
 	baseUrl?: string;
 	/** Number of top ports to sample with naabu. Default: 20. */
 	portSampleSize?: number;
+	/** Optional httpx detected tech labels (e.g. from prior httpx_probe) to include in IOC token scanning. */
+	httpxTech?: string[];
 	/** Optional dependency overrides (primarily for unit tests). */
 	deps?: HoneypotGatherDeps;
 }
@@ -77,7 +80,7 @@ export interface GatherHoneypotOptions {
  * Known public honeypot software names / signature keywords used as deterministic
  * observations handed to the LLM (not hard verdict rules).
  */
-const KNOWN_HONEYPOT_TOKENS = [
+export const KNOWN_HONEYPOT_TOKENS = [
 	"cowrie",
 	"kippo",
 	"dionaea",
@@ -95,6 +98,20 @@ const KNOWN_HONEYPOT_TOKENS = [
 	"ihoneypot",
 	"g-net",
 ] as const;
+
+/**
+ * Scans arbitrary text (banner, HTTP body, httpx tech string, Shodan excerpt, etc.)
+ * for known honeypot software fingerprint tokens. Returns deduplicated lowercase tokens.
+ */
+export function extractHoneypotTokens(text: string): string[] {
+	if (!text) return [];
+	const lower = text.toLowerCase();
+	const found: string[] = [];
+	for (const token of KNOWN_HONEYPOT_TOKENS) {
+		if (lower.includes(token)) found.push(token);
+	}
+	return found;
+}
 
 /**
  * Extracts a normalized bare hostname or IP from a URL, host:port, or domain/IP string.
@@ -210,13 +227,7 @@ export function parseShodanHostOutput(
 }
 
 function extractIocKeywords(sources: string[]): string[] {
-	const found = new Set<string>();
-	const combined = sources.join("\n").toLowerCase();
-	if (!combined) return [];
-	for (const token of KNOWN_HONEYPOT_TOKENS) {
-		if (combined.includes(token)) found.add(token);
-	}
-	return [...found];
+	return extractHoneypotTokens(sources.filter(Boolean).join("\n"));
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -385,6 +396,7 @@ export async function gatherHoneypotObservation(
 		coherenceMismatches: 0,
 		banners: [],
 		httpBodies: [],
+		httpxTech: options.httpxTech && options.httpxTech.length > 0 ? [...options.httpxTech] : undefined,
 		iocKeywords: [],
 		shodan: {
 			available: false,
@@ -519,6 +531,8 @@ export async function gatherHoneypotObservation(
 			}
 		})();
 
+		const httpHeaderValues: string[] = [];
+
 		const httpTask = (async () => {
 			const baseCandidates: string[] = [];
 			if (options.baseUrl && /^https?:\/\//i.test(options.baseUrl)) {
@@ -571,6 +585,11 @@ export async function gatherHoneypotObservation(
 			for (const r of responses) {
 				if (r.body.trim()) {
 					obs.httpBodies.push(r.body.slice(0, 800));
+				}
+				for (const [hk, hv] of Object.entries(r.headers)) {
+					if (hv && /^(server|x-powered-by|x-generator|x-aspnet-version|x-honeypot|via)$/i.test(hk)) {
+						httpHeaderValues.push(`${hk}: ${hv.slice(0, 120)}`);
+					}
 				}
 			}
 
@@ -662,9 +681,14 @@ export async function gatherHoneypotObservation(
 		// 4. Extract IOC / honeypot fingerprint tokens from collected text (data only — handed to LLM)
 		obs.iocKeywords = extractIocKeywords([
 			...obs.httpBodies,
+			...httpHeaderValues,
 			...obs.banners.map((b) => b.banner),
+			...obs.banners.map((b) => b.productHint ?? ""),
+			...(obs.httpxTech ?? []),
 			obs.shodan.httpTitle ?? "",
 			obs.shodan.rawExcerpt ?? "",
+			obs.shodan.org ?? "",
+			obs.shodan.os ?? "",
 		]);
 	};
 

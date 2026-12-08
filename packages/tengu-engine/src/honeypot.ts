@@ -2,13 +2,17 @@ import { createHash } from "node:crypto";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import {
+	extractHoneypotTokens,
 	extractHostFromTarget,
 	gatherHoneypotObservation,
 	type GatherHoneypotOptions,
 	type HoneypotObservation,
 	type HoneypotShodanFacts,
+	KNOWN_HONEYPOT_TOKENS,
 } from "@tengu/ops";
 import type { AssetNode, Finding, Severity, TenguStore } from "@tengu/store";
+
+export { extractHoneypotTokens, KNOWN_HONEYPOT_TOKENS };
 
 export type HoneypotVerdict = "clear" | "suspicious" | "likely-honeypot" | "unknown";
 
@@ -172,10 +176,29 @@ export function computeDeterministicScorecard(obs: HoneypotObservation): Honeypo
 		}
 	}
 
-	// 5. Known honeypot fingerprint tokens in banners/bodies/Shodan
-	if (obs.iocKeywords.length > 0) {
+	// 5. Known honeypot fingerprint tokens in banners/bodies/httpx tech/Shodan
+	const detectedIocTokens = [
+		...new Set([
+			...obs.iocKeywords,
+			...extractHoneypotTokens(
+				[
+					...obs.banners.map((b) => `${b.banner} ${b.productHint ?? ""}`),
+					...obs.httpBodies,
+					...(obs.httpxTech ?? []),
+					...obs.serviceCoherence,
+					obs.shodan.httpTitle ?? "",
+					obs.shodan.rawExcerpt ?? "",
+					obs.shodan.org ?? "",
+					obs.shodan.os ?? "",
+				]
+					.filter(Boolean)
+					.join("\n"),
+			),
+		]),
+	];
+	if (detectedIocTokens.length > 0) {
 		score += 0.3;
-		evidence.push(`Known honeypot fingerprint token(s) observed: ${obs.iocKeywords.slice(0, 5).join(", ")}`);
+		evidence.push(`Known honeypot fingerprint token(s) observed: ${detectedIocTokens.slice(0, 5).join(", ")}`);
 	}
 
 	score = clamp01(score, 0);
@@ -677,10 +700,31 @@ export class HoneypotAssessmentManager {
 		taskInFlight.add(host);
 
 		const budgetMs = Math.max(1_000, Math.min(15_000, options.budgetMs ?? 15_000));
+		const httpxTech: string[] = [];
+		try {
+			for (const asset of store.listAssets({ taskId })) {
+				if (extractHostFromTarget(asset.value) !== host) continue;
+				const meta = asset.metadata as Record<string, unknown> | undefined;
+				if (!meta) continue;
+				if (Array.isArray(meta.tech)) {
+					for (const t of meta.tech) {
+						if (typeof t === "string" && t.trim()) httpxTech.push(t.trim());
+					}
+				} else if (typeof meta.tech === "string" && meta.tech.trim()) {
+					httpxTech.push(meta.tech.trim());
+				}
+				if (typeof meta.webserver === "string" && meta.webserver.trim()) {
+					httpxTech.push(meta.webserver.trim());
+				}
+			}
+		} catch {
+			// Fail-open if store read fails
+		}
 		try {
 			const obs = await this.gatherFn(rawTarget, {
 				budgetMs,
 				baseUrl: options.baseUrl ?? (/^https?:\/\//i.test(rawTarget) ? rawTarget : undefined),
+				httpxTech: httpxTech.length > 0 ? [...new Set(httpxTech)] : undefined,
 			});
 			if (options.isCancelled?.()) return null;
 			const assessment = await assessHoneypotObservation(obs, { llmAssess: options.llmAssess });
