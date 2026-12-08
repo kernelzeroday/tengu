@@ -58,6 +58,22 @@ export interface RuntimeConfigSnapshot {
 	adaptive: boolean;
 }
 
+export type AgentCardTone = "info" | "ok" | "warning" | "error" | "running";
+
+export interface AgentCardField {
+	key: string;
+	value: string;
+}
+
+export interface AgentCardPayload {
+	title: string;
+	tone?: AgentCardTone;
+	status?: string;
+	body?: string[];
+	fields?: AgentCardField[];
+	summary?: string;
+}
+
 export interface TenguToolContext {
 	intercept?: InterceptEngine;
 	store: TenguStore;
@@ -78,6 +94,8 @@ export interface TenguToolContext {
 	onResumeEngagement?: (taskId: number) => boolean;
 	onStopEngagement?: (taskId: number) => boolean;
 	onTaskChanged?: (taskId: number) => void;
+	/** Optional TUI hook fired when the agent calls render_card to display a visual card in chat. */
+	onRenderCard?: (card: AgentCardPayload) => void;
 	/** Optional live-runtime hook allowing Planner / Main Agent to self-configure the running orchestrator process. */
 	onConfigureRuntime?: (taskId: number, patch: RuntimeConfigPatch) => RuntimeConfigSnapshot | null;
 	/** Optional LLM-backed Finding Curator mini-worker for semantic dedup & severity calibration. */
@@ -2533,6 +2551,78 @@ export class TenguToolSet {
 		];
 	}
 
+	renderCardTool(): AgentTool<any> {
+		return makeTool(
+			"render_card",
+			"Render UI Card",
+			"Display a compact bordered visual card in the operator's TUI chat transcript (title bar, status badge, optional key/value fields, body lines, and footer summary). Fire-and-forget UI presentation tool.",
+			"parallel",
+			{
+				title: { type: "string", description: "Card title displayed in the top bar" },
+				tone: {
+					type: "string",
+					enum: ["info", "ok", "warning", "error", "running"],
+					description: "Semantic accent color tone (default: info)",
+				},
+				status: { type: "string", description: "Optional short status badge label (e.g. OK, RUNNING, WARN, ERROR)" },
+				fields: {
+					type: "array",
+					items: {
+						type: "object",
+						properties: {
+							key: { type: "string" },
+							value: { type: "string" },
+						},
+						required: ["key", "value"],
+					},
+					description: "Optional key/value metadata rows (max 12)",
+				},
+				body: {
+					type: "array",
+					items: { type: "string" },
+					description: "Optional body lines (max 16 lines)",
+				},
+				summary: { type: "string", description: "Optional compact footer/summary line" },
+			},
+			["title"],
+			(p) => {
+				const validTones = new Set<AgentCardTone>(["info", "ok", "warning", "error", "running"]);
+				const rawTone = typeof p.tone === "string" ? p.tone.toLowerCase() : "info";
+				const tone: AgentCardTone = validTones.has(rawTone as AgentCardTone) ? (rawTone as AgentCardTone) : "info";
+				const title = String(p.title ?? "").trim().slice(0, 120) || "Card";
+				const status = typeof p.status === "string" && p.status.trim() ? p.status.trim().slice(0, 24) : undefined;
+				const fields: AgentCardField[] | undefined = Array.isArray(p.fields)
+					? p.fields
+							.filter((f: unknown): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
+							.slice(0, 12)
+							.map((f: Record<string, unknown>) => ({
+								key: String(f.key ?? "").trim().slice(0, 32),
+								value: String(f.value ?? "").trim().slice(0, 160),
+							}))
+							.filter((f: AgentCardField) => f.key.length > 0 || f.value.length > 0)
+					: undefined;
+				const rawBody = typeof p.body === "string" ? p.body.split("\n") : Array.isArray(p.body) ? p.body : undefined;
+				const body = rawBody
+					? rawBody
+							.slice(0, 16)
+							.map((line: unknown) => String(line ?? "").slice(0, 240))
+					: undefined;
+				const summary = typeof p.summary === "string" && p.summary.trim() ? p.summary.trim().slice(0, 160) : undefined;
+
+				const card: AgentCardPayload = {
+					title,
+					tone,
+					...(status ? { status } : {}),
+					...(fields && fields.length > 0 ? { fields } : {}),
+					...(body && body.length > 0 ? { body } : {}),
+					...(summary ? { summary } : {}),
+				};
+				this.ctx.onRenderCard?.(card);
+				return ok({ card_rendered: true });
+			},
+		);
+	}
+
 	allTools(): AgentTool<any>[] {
 		const map = new Map<string, AgentTool<any>>();
 		for (const t of [
@@ -2550,6 +2640,7 @@ export class TenguToolSet {
 			this.resumeEngagementTool(),
 			this.stopEngagementTool(),
 			this.generateReportTool(),
+			this.renderCardTool(),
 		]) {
 			map.set(t.name, t);
 		}

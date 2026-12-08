@@ -37,11 +37,12 @@ import {
 	stopBackgroundTask,
 } from "./daemon.ts";
 import type { PiModelConfig, ResolvedPiEndpoint } from "./pi-config.ts";
-import { type LoadedSession, TenguSessionManager } from "./sessions.ts";
+import { type LoadedSession, type SessionContentPart, TenguSessionManager } from "./sessions.ts";
 import {
 	hJoin,
 	padRight,
 	progressBar,
+	renderAgentCard,
 	renderMarkdown,
 	renderPanel,
 	selectedRow,
@@ -554,10 +555,15 @@ export class TenguCockpitApp implements Component {
 			);
 			return;
 		}
-		const renderW = Math.max(44, Math.floor(this.lastWidth * 0.64));
+		const renderW = Math.max(44, this.sidebarOpen ? Math.floor((this.lastWidth - 1) * 0.67) - 4 : this.lastWidth - 4);
 		for (const entry of session.messages) {
+			const cards = entry.message.content
+				.filter((c): c is Extract<SessionContentPart, { type: "card" }> => c.type === "card" && Boolean(c.card))
+				.map((c) => c.card);
 			const text = entry.message.content
-				.map((c) => (c.type === "text" ? c.text : `[tool: ${c.name}]`))
+				.filter((c) => c.type !== "card")
+				.map((c) => (c.type === "text" ? c.text : c.type === "toolCall" ? `[tool: ${c.name}]` : ""))
+				.filter(Boolean)
 				.join("\n");
 			if (entry.message.role === "user") {
 				this.chatLines.push(`${theme.amberBold("› you")} ${text}`, "");
@@ -576,7 +582,13 @@ export class TenguCockpitApp implements Component {
 						this.chatLines.push(`  ${ic} ${theme.cyan(`⚙ ${t.name}`)} ${theme.subtle(`${t.durationMs ?? 0}ms`)}`);
 					}
 				}
-				this.chatLines.push(...renderMarkdown(text, renderW), "");
+				for (const card of cards) {
+					this.chatLines.push(...renderAgentCard(card, renderW));
+				}
+				if (text.trim().length > 0) {
+					this.chatLines.push(...renderMarkdown(text, renderW));
+				}
+				this.chatLines.push("");
 			} else {
 				this.chatLines.push(theme.muted(text));
 			}
@@ -1189,12 +1201,18 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 	}
 
 
+	private serializeContentPartForLlm(c: SessionContentPart): string {
+		if (c.type === "text") return c.text;
+		if (c.type === "card") return `[card: ${c.card.title}${c.card.summary ? ` — ${c.card.summary}` : ""}]`;
+		return `[tool: ${c.name}]`;
+	}
+
 	private buildRestoredAgentMessages(excludeLastUserText?: string): AgentMessage[] {
 		const msgs = [...this.currentSession.messages];
 		if (excludeLastUserText && msgs.length > 0) {
 			const last = msgs[msgs.length - 1]!;
 			const lastText = last.message.content
-				.map((c) => (c.type === "text" ? c.text : `[tool: ${c.name}]`))
+				.map((c) => this.serializeContentPartForLlm(c))
 				.join("\n");
 			if (last.message.role === "user" && lastText === excludeLastUserText) {
 				msgs.pop();
@@ -1203,7 +1221,7 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 		const out: AgentMessage[] = [];
 		for (const entry of msgs) {
 			const text = entry.message.content
-				.map((c) => (c.type === "text" ? c.text : `[tool: ${c.name}]`))
+				.map((c) => this.serializeContentPartForLlm(c))
 				.join("\n");
 			const ts = Date.parse(entry.timestamp) || Date.now();
 			if (entry.message.role === "user") {
@@ -1306,6 +1324,10 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 								},
 								onPauseEngagement: (tid) => this.togglePauseResume(tid),
 								onStopEngagement: (tid) => this.stopActiveRun(tid),
+								onRenderCard: (card) => {
+									this.chatStream.onCardRendered(card);
+									this.onRenderNeeded?.();
+								},
 							})
 							.allTools()
 					: [];
@@ -1430,18 +1452,26 @@ ${insp.redactedPreview ? `\`\`\`\n${insp.redactedPreview}\n\`\`\`` : ""}`;
 				if (fallbackText) this.chatStream.responseText = fallbackText;
 			}
 
-			// Persist assistant turn to JSONL session
+			// Persist assistant turn to JSONL session (including any agent-rendered cards)
 			const totalTok = this.chatStream.thinkingTokens + this.chatStream.responseTokens;
 			const savedText = this.chatStream.responseText;
-			if (savedText || this.chatStream.tools.length > 0) {
-				this.sessions.appendMessage(owningSessionId, {
+			if (savedText || this.chatStream.tools.length > 0 || this.chatStream.cards.length > 0) {
+				const contentParts: SessionContentPart[] = [];
+				if (savedText) contentParts.push({ type: "text", text: savedText });
+				for (const card of this.chatStream.cards) {
+					contentParts.push({ type: "card", card });
+				}
+				const savedEntry = this.sessions.appendMessage(owningSessionId, {
 					role: "assistant",
-					content: [{ type: "text", text: savedText }],
+					content: contentParts,
 					thinking: this.chatStream.thinkingText || undefined,
 					tools: this.chatStream.tools.map((t) => ({ name: t.name, status: t.status, durationMs: t.durationMs })),
 					model: model.id,
 					tokens: totalTok,
 				});
+				if (this.currentSession.header.id === owningSessionId) {
+					this.currentSession.messages.push(savedEntry);
+				}
 			}
 
 			const mainW = this.sidebarOpen ? Math.floor((this.lastWidth - 1) * 0.67) : this.lastWidth;

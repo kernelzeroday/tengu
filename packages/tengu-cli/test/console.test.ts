@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { TuiAltScreen, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
-import { writeLiveStatusSnapshot } from "@tengu/engine";
+import { LlmPool, TenguOrchestrator, writeLiveStatusSnapshot } from "@tengu/engine";
 import { InterceptEngine } from "@tengu/intercept";
 import { SqliteTenguStore } from "@tengu/store";
 import {
@@ -14,6 +14,7 @@ import {
 	getStatusFilePath,
 	isTransientLlmError,
 	PickerModal,
+	renderAgentCard,
 	renderMarkdown,
 	ScrollableModal,
 	shimmerText,
@@ -657,6 +658,160 @@ test("Slash-command overlay parity, /sidebar 3-state commands, and Esc/q overlay
 		assert.equal(app.sidebarState, "minimized");
 		await app.submitPrompt("/sidebar close");
 		assert.equal(app.sidebarState, "closed");
+	} finally {
+		store.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Agent-rendered cards: renderAgentCard width safety, render_card tool execution, and JSONL session persistence/rehydration", async () => {
+	const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+	// 1. renderAgentCard across all tones and narrow terminal widths
+	for (const tone of ["info", "ok", "warning", "error", "running"] as const) {
+		for (const width of [24, 40, 80]) {
+			const lines = renderAgentCard(
+				{
+					title: `Scan Summary (${tone}) with a reasonably long title`,
+					tone,
+					status: tone.toUpperCase(),
+					fields: [
+						{ key: "Target", value: "https://juice.local:3000/api/v1/users" },
+						{ key: "Findings", value: "2 High · 1 Medium" },
+					],
+					body: ["SQLi confirmed on /rest/products/search", "JWT none-alg rejected cleanly"],
+					summary: "Next: verify admin role escalation",
+				},
+				width,
+			);
+			assert.ok(lines.length >= 4 && lines.length <= 28, `Card height should stay compact: ${lines.length}`);
+			for (const l of lines) {
+				assert.ok(visibleWidth(l) <= width, `Card overflow at width=${width} (${tone}): ${visibleWidth(l)}`);
+			}
+		}
+	}
+
+	// 2. End-to-end tool call via render_card -> TUI chat -> JSONL -> resume rehydration
+	const dir = mkdtempSync(join(tmpdir(), "tengu-card-"));
+	const store = new SqliteTenguStore(":memory:");
+	try {
+		const intercept = new InterceptEngine({ store });
+		const orchestrator = new TenguOrchestrator({
+			store,
+			intercept,
+			pool: new LlmPool([]),
+			workspaceDir: join(dir, "workspace"),
+		});
+		const model = {
+			id: "inkling-2-mini",
+			name: "Inkling 2 Mini",
+			api: "openai-completions" as const,
+			provider: "kelsey-ai-llama.cpp",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 262144,
+			maxTokens: 8192,
+		};
+		let turn = 0;
+		const piConfig: PiModelConfig = {
+			agentDir: "/tmp/mock-pi",
+			defaultProvider: model.provider,
+			defaultModelId: model.id,
+			active: { provider: model.provider, model, apiKey: "test-key", isDefault: true },
+			available: [{ provider: model.provider, model, apiKey: "test-key", isDefault: true }],
+			streamFn: () => {
+				turn++;
+				const stream = createAssistantMessageEventStream();
+				const msg: AssistantMessage =
+					turn === 1
+						? {
+								role: "assistant",
+								content: [
+									{
+										type: "toolCall",
+										id: "call_card_1",
+										name: "render_card",
+										arguments: {
+											title: "Target Profile",
+											tone: "ok",
+											status: "READY",
+											fields: [
+												{ key: "Host", value: "127.0.0.1:3000" },
+												{ key: "Stack", value: "Express / SQLite" },
+											],
+											body: ["Scope verified and baseline probe succeeded."],
+											summary: "Ready for round 1",
+										},
+									},
+								],
+								api: model.api,
+								provider: model.provider,
+								model: model.id,
+								usage: { input: 20, output: 15, cacheRead: 0, cacheWrite: 0, totalTokens: 35, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+								stopReason: "toolUse",
+								timestamp: Date.now(),
+							}
+						: {
+								role: "assistant",
+								content: [{ type: "text", text: "Profile card rendered above." }],
+								api: model.api,
+								provider: model.provider,
+								model: model.id,
+								usage: { input: 30, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 40, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+								stopReason: "stop",
+								timestamp: Date.now(),
+							};
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: msg });
+					stream.push({ type: "done", reason: msg.stopReason === "toolUse" ? "toolUse" : "stop", message: msg });
+				});
+				return stream;
+			},
+		};
+
+		const app = new TenguCockpitApp({
+			store,
+			intercept,
+			orchestrator,
+			piConfig,
+			tenguHome: dir,
+			getRows: () => 30,
+		});
+
+		await app.submitPrompt("show me the target profile card");
+		const rendered = stripAnsi(app.chatLines.join("\n"));
+		assert.ok(rendered.includes("Target Profile"), "Card title should appear in chat transcript");
+		assert.ok(rendered.includes("READY"), "Card status badge should appear in chat transcript");
+		assert.ok(rendered.includes("127.0.0.1:3000"), "Card field value should appear in chat transcript");
+		assert.ok(rendered.includes("Profile card rendered above."), "Assistant text should appear after card");
+
+		// Verify card persisted into JSONL session file
+		const sessId = app.currentSession.header.id;
+		const loaded = new TenguSessionManager(dir).loadSession(sessId);
+		assert.ok(loaded);
+		const assistantEntry = loaded.messages.find((m) => m.message.role === "assistant");
+		assert.ok(assistantEntry);
+		const cardPart = assistantEntry.message.content.find((c) => c.type === "card");
+		assert.ok(cardPart && cardPart.type === "card", "JSONL session must contain serialized card part");
+		assert.equal(cardPart.card.title, "Target Profile");
+		assert.equal(cardPart.card.tone, "ok");
+
+		// Resume in a fresh cockpit instance and verify card rehydrates cleanly
+		const resumed = new TenguCockpitApp({
+			store,
+			intercept,
+			orchestrator,
+			piConfig,
+			tenguHome: dir,
+			resumeSessionId: sessId,
+			getRows: () => 30,
+		});
+		const rehydrated = stripAnsi(resumed.chatLines.join("\n"));
+		assert.ok(rehydrated.includes("Target Profile"), "Rehydrated chat must include persisted card title");
+		assert.ok(rehydrated.includes("Express / SQLite"), "Rehydrated chat must include persisted card fields");
+		assert.ok(rehydrated.includes("Ready for round 1"), "Rehydrated chat must include persisted card summary");
 	} finally {
 		store.close();
 		rmSync(dir, { recursive: true, force: true });

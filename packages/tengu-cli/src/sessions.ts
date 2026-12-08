@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { AgentCardPayload } from "@tengu/engine";
 
 export interface SessionHeaderEntry {
 	type: "session";
@@ -15,7 +16,8 @@ export interface SessionHeaderEntry {
 
 export type SessionContentPart =
 	| { type: "text"; text: string }
-	| { type: "toolCall"; name: string; arguments?: Record<string, unknown> };
+	| { type: "toolCall"; name: string; arguments?: Record<string, unknown> }
+	| { type: "card"; card: AgentCardPayload };
 
 export interface SessionMessageEntry {
 	type: "message";

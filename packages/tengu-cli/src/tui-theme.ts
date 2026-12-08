@@ -1,4 +1,5 @@
-import { Markdown, type MarkdownTheme, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Markdown, type MarkdownTheme, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import type { AgentCardPayload, AgentCardTone } from "@tengu/engine";
 import type { Severity } from "@tengu/store";
 
 const RESET = "\x1b[0m";
@@ -167,5 +168,140 @@ export function hJoin(left: string[], right: string[], leftW: number, rightW: nu
 		const r = padRight(right[i] ?? "", rightW);
 		out.push(`${l} ${r}`);
 	}
+	return out;
+}
+
+function cardToneStyle(tone: AgentCardTone): {
+	border: (s: string) => string;
+	title: (s: string) => string;
+	badge: (s: string) => string;
+	defaultStatus: string;
+} {
+	switch (tone) {
+		case "ok":
+			return {
+				border: theme.emerald,
+				title: (s) => theme.bold(theme.emerald(s)),
+				badge: (s) => `${BOLD}${bg(6, 95, 70)}${fg(236, 253, 245)} ${s} ${RESET}`,
+				defaultStatus: "OK",
+			};
+		case "warning":
+			return {
+				border: theme.amber,
+				title: theme.amberBold,
+				badge: (s) => `${BOLD}${bg(146, 64, 14)}${fg(255, 251, 235)} ${s} ${RESET}`,
+				defaultStatus: "WARN",
+			};
+		case "error":
+			return {
+				border: theme.crimson,
+				title: theme.crimsonBold,
+				badge: (s) => `${BOLD}${bg(153, 27, 27)}${fg(254, 242, 242)} ${s} ${RESET}`,
+				defaultStatus: "ERROR",
+			};
+		case "running":
+			return {
+				border: theme.violet,
+				title: (s) => theme.bold(theme.violet(s)),
+				badge: (s) => `${BOLD}${bg(91, 33, 182)}${fg(245, 243, 255)} ${s} ${RESET}`,
+				defaultStatus: "RUNNING",
+			};
+		default:
+			return {
+				border: theme.border,
+				title: theme.cyanBold,
+				badge: (s) => `${bg(30, 41, 59)}${fg(125, 211, 252)} ${s} ${RESET}`,
+				defaultStatus: "INFO",
+			};
+	}
+}
+
+/**
+ * Renders a compact pi/omp-style agent UI card safely clipped to `maxWidth`.
+ */
+export function renderAgentCard(card: AgentCardPayload, maxWidth: number): string[] {
+	const safeMax = Math.max(12, maxWidth);
+	const w = Math.min(safeMax, 74);
+	const innerW = Math.max(8, w - 2);
+	const contentW = Math.max(6, innerW - 2);
+	const tone: AgentCardTone = card.tone ?? "info";
+	const st = cardToneStyle(tone);
+
+	const badgeText = (card.status || st.defaultStatus).toUpperCase().slice(0, 16);
+	const badge = st.badge(badgeText);
+	const badgeVis = visibleWidth(badge);
+
+	// Top border: ╭─ <title> ─── <badge> ─╮
+	const titleBudget = Math.max(4, innerW - badgeVis - 5);
+	const titleStr = st.title(` ${truncateToWidth(card.title || "Card", titleBudget, "…")} `);
+	const titleVis = visibleWidth(titleStr);
+	const showBadge = titleVis + badgeVis + 4 <= innerW;
+	let top: string;
+	if (showBadge) {
+		const dashCount = Math.max(1, innerW - 1 - titleVis - badgeVis - 1);
+		top = `${st.border("╭─")}${titleStr}${st.border("─".repeat(dashCount))}${badge}${st.border("─╮")}`;
+	} else {
+		const dashCount = Math.max(0, innerW - 1 - titleVis);
+		top = `${st.border("╭─")}${titleStr}${st.border(`${"─".repeat(dashCount)}╮`)}`;
+	}
+
+	const rows: string[] = [];
+
+	// Key/value fields with monospace alignment
+	if (card.fields && card.fields.length > 0) {
+		const maxKeyLen = Math.min(
+			18,
+			Math.max(...card.fields.map((f) => visibleWidth(f.key))),
+		);
+		for (const f of card.fields.slice(0, 12)) {
+			const k = padRight(truncateToWidth(f.key, maxKeyLen, "…"), maxKeyLen);
+			const valBudget = Math.max(6, contentW - maxKeyLen - 2);
+			const valLines = wrapTextWithAnsi(f.value, valBudget);
+			const firstVal = valLines[0] ?? "";
+			rows.push(`${theme.muted(k)}  ${firstVal}`);
+			for (const cont of valLines.slice(1, 3)) {
+				rows.push(`${" ".repeat(maxKeyLen)}  ${cont}`);
+			}
+		}
+	}
+
+	// Body lines
+	if (card.body && card.body.length > 0) {
+		if (rows.length > 0) rows.push("");
+		for (const rawLine of card.body.slice(0, 16)) {
+			if (!rawLine) {
+				rows.push("");
+				continue;
+			}
+			for (const wrapped of wrapTextWithAnsi(rawLine, contentW)) {
+				rows.push(wrapped);
+			}
+		}
+	}
+
+	// Optional summary footer
+	if (card.summary) {
+		if (rows.length > 0) rows.push(theme.border("─".repeat(contentW)));
+		for (const wrapped of wrapTextWithAnsi(card.summary, contentW).slice(0, 2)) {
+			rows.push(theme.muted(wrapped));
+		}
+	}
+
+	if (rows.length === 0) {
+		rows.push(theme.subtle("(empty card)"));
+	}
+
+	// Keep card compact so it never blows the 800-line chat cap
+	const MAX_CARD_ROWS = 24;
+	const clippedRows = rows.length > MAX_CARD_ROWS
+		? [...rows.slice(0, MAX_CARD_ROWS - 1), theme.subtle(`… ${rows.length - (MAX_CARD_ROWS - 1)} more lines`)]
+		: rows;
+
+	const out: string[] = [truncateToWidth(top, safeMax, "")];
+	for (const r of clippedRows) {
+		const padded = padRight(` ${r}`, innerW);
+		out.push(truncateToWidth(`${st.border("│")}${padded}${st.border("│")}`, safeMax, ""));
+	}
+	out.push(truncateToWidth(st.border(`╰${"─".repeat(innerW)}╯`), safeMax, ""));
 	return out;
 }

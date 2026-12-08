@@ -1,5 +1,6 @@
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { renderMarkdown, theme } from "./tui-theme.ts";
+import type { AgentCardPayload } from "@tengu/engine";
+import { renderAgentCard, renderMarkdown, theme } from "./tui-theme.ts";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SHIMMER_BAND = 4.0;
@@ -130,6 +131,7 @@ export class ChatStreamState {
 	public responseText = "";
 	public responseTokens = 0;
 	public tools: InlineToolEvent[] = [];
+	public cards: AgentCardPayload[] = [];
 	public frame = 0;
 	public spinnerTick = 0;
 	public animations = true;
@@ -151,6 +153,7 @@ export class ChatStreamState {
 		this.responseText = "";
 		this.responseTokens = 0;
 		this.tools = [];
+		this.cards = [];
 		this.frame = 0;
 		this.spinnerTick = 0;
 		this.aborted = false;
@@ -232,6 +235,10 @@ export class ChatStreamState {
 			target.durationMs = now - target.startedAt;
 		}
 		this.phase = "prefill";
+	}
+
+	onCardRendered(card: AgentCardPayload): void {
+		this.cards.push(card);
 	}
 
 	private elapsedSec(from = this.startedAt): string {
@@ -330,6 +337,11 @@ export class ChatStreamState {
 			}
 		}
 
+		// 3b. Agent-rendered UI cards
+		for (const card of this.cards) {
+			lines.push(...renderAgentCard(card, w));
+		}
+
 		// 4. Live streaming Markdown with block cursor
 		if (this.responseText.length > 0) {
 			const rendered = renderMarkdown(`${this.responseText}▍`, w);
@@ -369,6 +381,10 @@ export class ChatStreamState {
 		for (const t of this.tools) {
 			const icon = t.status === "error" ? theme.crimson("✗") : theme.emerald("✓");
 			lines.push(`  ${icon} ${theme.cyan(`⚙ ${t.name}`)} ${theme.subtle(`${t.durationMs ?? 0}ms`)}`);
+		}
+
+		for (const card of this.cards) {
+			lines.push(...renderAgentCard(card, w));
 		}
 
 		if (this.responseText.trim().length > 0) {

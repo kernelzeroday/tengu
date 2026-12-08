@@ -193,6 +193,7 @@ export function buildMainAgentPrompt(task?: Task | null): string {
 		"- Launch, pause, resume, or stop autonomous Planner/Worker runs directly via start_engagement (foreground or background daemon), pause_engagement, resume_engagement, and stop_engagement.",
 		"- Run direct security checks (HTTP requests, probing, JS auditing, Nuclei/ProjectDiscovery scans, vuln intel lookup, OOB listeners, scripts).",
 		"- Record facts, findings, and SHA-256 verified evidence artifacts.",
+		"- Render structured status/summary cards directly in chat using render_card(title, tone?, status?, fields?, body?, summary?).",
 		"- Guide or inspect autonomous Planner/Worker runs and answer operator side-questions.",
 		"- Strictly honor authorized scope and three-layer intercept controls.",
 		"",

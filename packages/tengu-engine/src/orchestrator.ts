@@ -657,7 +657,7 @@ export class TenguOrchestrator {
 		taskId: number,
 		intentId?: number | null,
 		workerId?: string,
-		extraCallbacks?: Partial<Pick<TenguToolContext, "onStartEngagement" | "onPauseEngagement" | "onResumeEngagement" | "onStopEngagement" | "onTaskChanged">>,
+		extraCallbacks?: Partial<Pick<TenguToolContext, "onStartEngagement" | "onPauseEngagement" | "onResumeEngagement" | "onStopEngagement" | "onTaskChanged" | "onRenderCard">>,
 	): TenguToolSet {
 		const runDir = join(this.workspaceDir, `task-${taskId}`);
 		mkdirSync(runDir, { recursive: true });
