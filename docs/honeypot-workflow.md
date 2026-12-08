@@ -1,6 +1,6 @@
 # Honeypot Awareness Workflow — Design Plan
 
-**Status:** Plan only — not implemented. Grounded in the current Tengu architecture (orchestrator loop, exploration graph, findings, AssetEnricher, prompt injection, intercept engine).
+**Status:** Implemented. `packages/tengu-engine/src/honeypot.ts` (`HoneypotAssessmentManager`, `gatherHoneypotObservation`, `computeDeterministicScorecard`, `assessHoneypotObservation`, `propagateHoneypotAssessment`) is wired into the engine via the orchestrator's pre-flight/probe paths and the planner/worker prompt injection. Grounded in the current Tengu architecture (orchestrator loop, exploration graph, findings, AssetEnricher, prompt injection, intercept engine).
 
 ## 1. Problem statement
 

@@ -129,7 +129,7 @@ interface TaskRunControl {
 	agents: Map<string, LiveAgentStatus>;
 }
 
-function extractTargetFromArgs(args: unknown): string | undefined {
+export function extractTargetFromArgs(args: unknown): string | undefined {
 	if (!args || typeof args !== "object") return undefined;
 	const rec = args as Record<string, unknown>;
 	for (const k of ["url", "login_url", "target", "domain"]) {
@@ -139,6 +139,26 @@ function extractTargetFromArgs(args: unknown): string | undefined {
 		const arr = rec[arrKey];
 		if (Array.isArray(arr) && typeof arr[0] === "string" && arr[0]) {
 			return arr[0];
+		}
+	}
+	// MCP module tools (e.g. msf_module_execute) take a nested `options` object
+	// whose keys are Metasploit datastore options such as RHOSTS/RHOST, RPORT, etc.
+	const nestedKeys = ["options", "datastore", "module_options", "arguments"];
+	for (const parentKey of nestedKeys) {
+		const nested = rec[parentKey];
+		if (!nested || typeof nested !== "object" || Array.isArray(nested)) continue;
+		const nestedRec = nested as Record<string, unknown>;
+		for (const k of ["RHOSTS", "RHOST", "HOSTS", "HOST"]) {
+			const val = nestedRec[k];
+			if (typeof val === "string" && val.trim()) return val.trim();
+			if (Array.isArray(val) && typeof val[0] === "string" && val[0].trim()) return val[0].trim();
+		}
+		// fallback: any RHOSTS-like key (RHOSTS, RHOSTS_COOKIE, ...)
+		for (const k of Object.keys(nestedRec)) {
+			if (!/^RHOST/i.test(k)) continue;
+			const val = nestedRec[k];
+			if (typeof val === "string" && val.trim()) return val.trim();
+			if (Array.isArray(val) && typeof val[0] === "string" && val[0].trim()) return val[0].trim();
 		}
 	}
 	return undefined;
