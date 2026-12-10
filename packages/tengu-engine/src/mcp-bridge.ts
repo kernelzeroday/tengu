@@ -20,6 +20,12 @@ export interface McpServerSpec {
 	url?: string;
 	headers?: Record<string, string>;
 	enabled?: boolean;
+	/**
+	 * Optional allowlist of server-side tool names to expose. When set, tools not in
+	 * the list are hidden from the worker's prompt instead of forwarded as plain AgentTools.
+	 * Empty/undefined = expose every tool the server reports (default).
+	 */
+	allowedTools?: string[];
 }
 
 /**
@@ -102,7 +108,9 @@ export class McpToolBridge {
 				});
 				await client.connect(transport);
 				const tools = await client.listTools();
-				const adapted: AgentTool<any>[] = tools.map((tool) => {
+				const allowed = spec.allowedTools ? new Set(spec.allowedTools) : null;
+				const visible = allowed ? tools.filter((t) => allowed.has(t.name)) : tools;
+				const adapted: AgentTool<any>[] = visible.map((tool) => {
 					const namespacedName = createMcpToolName(spec.name, tool.name);
 					const schema = normalizeMcpInputSchema(tool.inputSchema) ?? { type: "object", properties: {} };
 					const annotations = (tool as { annotations?: Record<string, unknown> }).annotations;
@@ -191,6 +199,16 @@ export function getBuiltinMcpSpecs(envPath = process.env.PATH ?? ""): McpServerS
 			command: "rea",
 			args: ["--mcp"],
 			enabled: true,
+			// Keep the rea surface small — all 274 tools would bloat every prompt with
+			// ~50k+ tokens of schema. Allowlist the safe, broadly-useful subset.
+			allowedTools: [
+				"open_binary",
+				"inspect_artifact",
+				"inspect_byte_entropy",
+				"binary_overview",
+				"binary_session",
+				"search_guidance",
+			],
 		});
 	}
 	return out;
